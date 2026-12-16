@@ -1,13 +1,13 @@
 import asyncio
 import json
-import uuid
-from datetime import datetime, timezone
-from sqlalchemy.ext.asyncio import AsyncSession
+from datetime import UTC, datetime
+
 from sqlalchemy import select, update
-from app.ingestion.github_client import GitHubClient
-from app.models.engineering import Project, Commit, PullRequest
-from app.models.workspace import Integration
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.logging import get_logger
+from app.ingestion.github_client import GitHubClient
+from app.models.engineering import Commit, Project, PullRequest
 
 logger = get_logger(__name__)
 
@@ -110,7 +110,7 @@ class GitHubIngestionService:
                     author_name=author.get("name", "Unknown"),
                     author_email=author.get("email", ""),
                     branch=None,  # enriched separately if needed
-                    committed_at=_parse_dt(author.get("date")) or datetime.now(timezone.utc),
+                    committed_at=_parse_dt(author.get("date")) or datetime.now(UTC),
                     additions=additions,
                     deletions=deletions,
                     changed_files=json.dumps(changed_files) if changed_files else None,
@@ -143,7 +143,7 @@ class GitHubIngestionService:
                         .values(
                             state=state,
                             merged_at=_parse_dt(rp.get("merged_at")),
-                            updated_at=_parse_dt(rp.get("updated_at")) or datetime.now(timezone.utc),
+                            updated_at=_parse_dt(rp.get("updated_at")) or datetime.now(UTC),
                         )
                     )
                     continue
@@ -163,8 +163,8 @@ class GitHubIngestionService:
                     author=rp.get("user", {}).get("login", "unknown"),
                     base_branch=rp.get("base", {}).get("ref", ""),
                     head_branch=rp.get("head", {}).get("ref", ""),
-                    created_at=_parse_dt(rp.get("created_at")) or datetime.now(timezone.utc),
-                    updated_at=_parse_dt(rp.get("updated_at")) or datetime.now(timezone.utc),
+                    created_at=_parse_dt(rp.get("created_at")) or datetime.now(UTC),
+                    updated_at=_parse_dt(rp.get("updated_at")) or datetime.now(UTC),
                     merged_at=_parse_dt(rp.get("merged_at")),
                     review_count=len(reviews),
                 )
@@ -175,7 +175,7 @@ class GitHubIngestionService:
             await self._db.execute(
                 update(Project)
                 .where(Project.id == project.id)
-                .values(synced_at=datetime.now(timezone.utc))
+                .values(synced_at=datetime.now(UTC))
             )
             await self._db.flush()
             logger.info("Ingestion complete for %s: %s", repo_full_name, summary)

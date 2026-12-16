@@ -3,14 +3,15 @@ Graph API endpoints — trigger graph construction and query the knowledge graph
 """
 
 import logging
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
 
-from app.db.postgres import get_db
-from app.models.engineering import Project
-from app.graph.service import GraphConstructionService
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.api.deps import get_workspace_member
+from app.db.postgres import get_db
+from app.graph.service import GraphConstructionService
+from app.models.engineering import Project
 
 router = APIRouter(prefix="/workspaces/{workspace_slug}/graph", tags=["graph"])
 logger = logging.getLogger(__name__)

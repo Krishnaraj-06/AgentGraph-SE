@@ -5,13 +5,14 @@ Graph construction service — builds Neo4j knowledge graph from Postgres data.
 import json
 from datetime import datetime
 from typing import Any
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
 
-from app.db.neo4j import get_neo4j_driver, run_query
-from app.models.engineering import Project, Commit, PullRequest
-from app.graph.schema import CYPHER_TEMPLATES, NodeLabel, RelationType
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.logging import get_logger
+from app.db.neo4j import run_query
+from app.graph.schema import CYPHER_TEMPLATES
+from app.models.engineering import Commit, Project, PullRequest
 
 logger = get_logger(__name__)
 

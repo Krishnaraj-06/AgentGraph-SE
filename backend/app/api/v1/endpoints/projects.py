@@ -1,12 +1,11 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import get_workspace_member
 from app.db.postgres import get_db
-from app.models.workspace import Workspace, WorkspaceMember
 from app.models.engineering import Project
 from app.schemas.project import ProjectCreateRequest, ProjectResponse
-from app.api.deps import get_workspace_member
 
 router = APIRouter(prefix="/workspaces/{workspace_slug}/projects", tags=["projects"])
 

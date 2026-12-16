@@ -2,10 +2,10 @@
 Neo4j graph schema definitions and node/relationship types.
 """
 
-from enum import Enum
+from enum import StrEnum
 
 
-class NodeLabel(str, Enum):
+class NodeLabel(StrEnum):
     """Node types in the knowledge graph."""
     DEVELOPER = "Developer"
     COMMIT = "Commit"
@@ -15,7 +15,7 @@ class NodeLabel(str, Enum):
     BRANCH = "Branch"
 
 
-class RelationType(str, Enum):
+class RelationType(StrEnum):
     """Relationship types in the knowledge graph."""
     AUTHORED = "AUTHORED"
     MODIFIED = "MODIFIED"

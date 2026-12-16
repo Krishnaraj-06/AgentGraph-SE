@@ -1,5 +1,6 @@
 from fastapi import APIRouter
-from app.api.v1.endpoints import auth, projects, health, github, overview, graph
+
+from app.api.v1.endpoints import auth, github, graph, health, overview, projects
 
 api_router = APIRouter()
 api_router.include_router(health.router)

@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -15,13 +15,13 @@ async def test_large_commit_graph_uses_bounded_batched_writes(monkeypatch):
         id=project_id,
         name="Large project",
         github_repo_full_name="owner/repo",
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
     commits = [
         SimpleNamespace(
             sha=f"{index:040x}",
             message=f"commit {index}",
-            committed_at=datetime.now(timezone.utc),
+            committed_at=datetime.now(UTC),
             additions=1,
             deletions=0,
             project_id=project_id,

@@ -1,11 +1,12 @@
-from datetime import datetime, timezone, timedelta
-from fastapi import APIRouter, Depends
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from datetime import UTC, datetime, timedelta
 
-from app.db.postgres import get_db
-from app.models.engineering import Project, Commit, PullRequest
+from fastapi import APIRouter, Depends
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.api.deps import get_workspace_member
+from app.db.postgres import get_db
+from app.models.engineering import Commit, Project, PullRequest
 
 router = APIRouter(prefix="/workspaces/{workspace_slug}/overview", tags=["overview"])
 
@@ -34,7 +35,7 @@ async def get_overview(
             "top_contributors": [], "recent_commits": [], "pr_breakdown": [],
         }
 
-    since_7d = datetime.now(timezone.utc) - timedelta(days=7)
+    since_7d = datetime.now(UTC) - timedelta(days=7)
 
     # Total commits
     total_commits = await db.scalar(

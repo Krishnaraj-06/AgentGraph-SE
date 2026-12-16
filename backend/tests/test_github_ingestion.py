@@ -1,6 +1,6 @@
 import asyncio
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -41,7 +41,7 @@ async def test_commit_details_are_fetched_with_bounded_concurrency():
 async def test_ingest_skips_duplicate_shas_in_github_response(monkeypatch):
     sha_one = "a" * 40
     sha_two = "b" * 40
-    commit_time = datetime.now(timezone.utc).isoformat()
+    commit_time = datetime.now(UTC).isoformat()
     raw_commits = [
         {
             "sha": sha_one,

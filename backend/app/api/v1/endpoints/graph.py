@@ -2,16 +2,19 @@
 Graph API endpoints — trigger graph construction and query the knowledge graph.
 """
 
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+import logging
 
-from app.db.postgres import get_db
-from app.models.engineering import Project
-from app.graph.service import GraphConstructionService
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.api.deps import get_workspace_member
+from app.db.postgres import get_db
+from app.graph.service import GraphConstructionService
+from app.models.engineering import Project
 
 router = APIRouter(prefix="/workspaces/{workspace_slug}/graph", tags=["graph"])
+logger = logging.getLogger(__name__)
 
 
 @router.post("/build/{project_id}")
@@ -46,8 +49,9 @@ async def build_graph(
     service = GraphConstructionService(db)
     try:
         stats = await service.build_project_graph(project_id)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Graph construction failed: {str(e)}")
+    except Exception:
+        logger.exception("Graph construction failed for project %s", project_id)
+        raise HTTPException(status_code=500, detail="Graph construction failed")
     
     return {
         "project_id": project_id,
@@ -81,8 +85,9 @@ async def rebuild_graph(
     service = GraphConstructionService(db)
     try:
         stats = await service.rebuild_project_graph(project_id)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Graph rebuild failed: {str(e)}")
+    except Exception:
+        logger.exception("Graph rebuild failed for project %s", project_id)
+        raise HTTPException(status_code=500, detail="Graph rebuild failed")
     
     return {
         "project_id": project_id,
@@ -113,8 +118,9 @@ async def get_graph(
     service = GraphConstructionService(db)
     try:
         graph = await service.get_project_graph(project_id)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Graph retrieval failed: {str(e)}")
+    except Exception:
+        logger.exception("Graph retrieval failed for project %s", project_id)
+        raise HTTPException(status_code=500, detail="Graph retrieval failed")
 
     return {"project_id": project_id, **graph}
 

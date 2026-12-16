@@ -1,24 +1,24 @@
-import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
 from sqlalchemy.sql import text
 
+from app.api.deps import get_workspace_member
 from app.db.postgres import get_db
-from app.models.workspace import User, Integration
-from app.models.engineering import Project, Commit, PullRequest
 from app.ingestion.github_client import GitHubClient
 from app.ingestion.github_ingestion import GitHubIngestionService
+from app.models.engineering import Commit, Project, PullRequest
+from app.models.workspace import Integration
 from app.schemas.github import (
     GitHubConnectRequest,
     GitHubConnectResponse,
-    GitHubRepoItem,
     GitHubLinkRepoRequest,
+    GitHubRepoItem,
     SyncStatusResponse,
     SyncTriggerResponse,
 )
-from app.api.deps import get_current_user, get_workspace_member
 
 router = APIRouter(prefix="/workspaces/{workspace_slug}/github", tags=["github"])
 
@@ -98,7 +98,7 @@ async def github_status(
         select(Integration).where(
             Integration.workspace_id == workspace.id,
             Integration.provider == "github",
-            Integration.is_active == True,
+            Integration.is_active.is_(True),
         )
     )
     integration = result.scalar_one_or_none()
@@ -180,7 +180,7 @@ async def trigger_sync(
         select(Integration).where(
             Integration.workspace_id == workspace.id,
             Integration.provider == "github",
-            Integration.is_active == True,
+            Integration.is_active.is_(True),
         )
     )
     integration = result.scalar_one_or_none()
@@ -200,7 +200,7 @@ async def trigger_sync(
         commits_ingested=summary["commits"],
         prs_ingested=summary["pull_requests"],
         skipped_commits=summary["skipped_commits"],
-        synced_at=datetime.now(timezone.utc),
+        synced_at=datetime.now(UTC),
     )
 
 

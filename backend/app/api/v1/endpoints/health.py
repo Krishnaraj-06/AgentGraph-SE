@@ -1,9 +1,10 @@
 from fastapi import APIRouter
-from app.schemas.project import HealthResponse
+
 from app.core.config import get_settings
 from app.db.neo4j import get_neo4j_driver
-from app.db.qdrant import get_qdrant_client
 from app.db.postgres import engine
+from app.db.qdrant import get_qdrant_client
+from app.schemas.project import HealthResponse
 
 settings = get_settings()
 router = APIRouter(tags=["health"])

@@ -1,7 +1,8 @@
+import re
 import uuid
 from datetime import datetime
+
 from pydantic import BaseModel, EmailStr, field_validator
-import re
 
 
 class UserRegisterRequest(BaseModel):

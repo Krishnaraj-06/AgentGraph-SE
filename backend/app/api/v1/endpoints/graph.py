@@ -45,6 +45,9 @@ from app.graph.timeline import (
 )
 from app.graph.service import GraphConstructionService
 from app.api.deps import get_workspace_member
+from app.db.postgres import get_db
+from app.graph.service import GraphConstructionService
+from app.models.engineering import Project
 
 router = APIRouter(prefix="/workspaces/{workspace_slug}/graph", tags=["graph"])
 logger = logging.getLogger(__name__)
@@ -1430,8 +1433,9 @@ async def get_graph(
     service = GraphConstructionService(db)
     try:
         graph = await service.get_project_graph(project_id)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Graph retrieval failed: {str(e)}")
+    except Exception:
+        logger.exception("Graph retrieval failed for project %s", project_id)
+        raise HTTPException(status_code=500, detail="Graph retrieval failed")
 
     return {"project_id": project_id, **graph}
 

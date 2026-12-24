@@ -1,5 +1,6 @@
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import Distance, VectorParams
+
 from app.core.config import get_settings
 from app.core.logging import get_logger
 

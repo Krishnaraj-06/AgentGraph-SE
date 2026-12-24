@@ -1,12 +1,12 @@
+import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-import jwt
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import decode_token
 from app.db.postgres import get_db
-from app.models.workspace import User, WorkspaceMember, Workspace
+from app.models.workspace import User, Workspace, WorkspaceMember
 
 bearer_scheme = HTTPBearer()
 

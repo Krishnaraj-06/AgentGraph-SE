@@ -1,15 +1,18 @@
 """Alembic environment configuration."""
+import os
+import sys
 from logging.config import fileConfig
+
 from sqlalchemy import engine_from_config, pool
+
 from alembic import context
-import sys, os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
+import app.models.engineering  # noqa: F401
+import app.models.workspace  # noqa: F401 — register models
 from app.core.config import get_settings
 from app.db.postgres import Base
-import app.models.workspace  # noqa: F401 — register models
-import app.models.engineering  # noqa: F401
 
 settings = get_settings()
 config = context.config

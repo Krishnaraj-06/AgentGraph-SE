@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
 
+from app.api.deps import get_workspace_member
 from app.db.postgres import get_db
 from app.models.workspace import Workspace, WorkspaceMember
 from app.models.engineering import GraphBuildJob, Project

@@ -7,12 +7,10 @@ from sqlalchemy.sql import text
 
 from app.api.deps import get_workspace_member
 from app.db.postgres import get_db
-from app.models.workspace import User, Integration
-from app.models.engineering import Project, Commit, PullRequest, Issue
 from app.ingestion.github_client import GitHubClient
 from app.ingestion.github_ingestion import GitHubIngestionService
-from app.models.engineering import Commit, Project, PullRequest
-from app.models.workspace import Integration
+from app.models.engineering import Commit, Issue, Project, PullRequest
+from app.models.workspace import Integration, User
 from app.schemas.github import (
     GitHubConnectRequest,
     GitHubConnectResponse,

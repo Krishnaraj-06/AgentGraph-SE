@@ -45,9 +45,6 @@ from app.graph.timeline import (
 )
 from app.graph.service import GraphConstructionService
 from app.api.deps import get_workspace_member
-from app.db.postgres import get_db
-from app.graph.service import GraphConstructionService
-from app.models.engineering import Project
 
 router = APIRouter(prefix="/workspaces/{workspace_slug}/graph", tags=["graph"])
 logger = logging.getLogger(__name__)

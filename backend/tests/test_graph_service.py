@@ -21,7 +21,7 @@ async def test_large_commit_graph_uses_bounded_batched_writes(monkeypatch):
         SimpleNamespace(
             sha=f"{index:040x}",
             message=f"commit {index} fixes #7",
-            committed_at=datetime.now(timezone.utc),
+            committed_at=datetime.now(UTC),
             additions=1,
             deletions=0,
             project_id=project_id,

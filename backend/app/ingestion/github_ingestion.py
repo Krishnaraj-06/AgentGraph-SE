@@ -3,12 +3,12 @@ import json
 from datetime import UTC, datetime
 
 from sqlalchemy import select, update
-from app.ingestion.github_client import GitHubClient, GitHubRateLimitError
-from app.models.engineering import Project, Commit, PullRequest, Issue
-from app.models.workspace import Integration
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.logging import get_logger
-from app.ingestion.github_client import GitHubClient
-from app.models.engineering import Commit, Project, PullRequest
+from app.ingestion.github_client import GitHubClient, GitHubRateLimitError
+from app.models.engineering import Commit, Issue, Project, PullRequest
+from app.models.workspace import Integration
 
 logger = get_logger(__name__)
 
@@ -315,7 +315,7 @@ class GitHubIngestionService:
                     branch=default_branch,
                     on_default_branch=True,
                     parent_count=len(parents) if isinstance(parents, list) else None,
-                    committed_at=_parse_dt(author.get("date")) or datetime.now(timezone.utc),
+                    committed_at=_parse_dt(author.get("date")) or datetime.now(UTC),
                     additions=additions,
                     deletions=deletions,
                     changed_files=json.dumps(changed_files) if has_detail else None,
@@ -345,7 +345,7 @@ class GitHubIngestionService:
                     update_vals: dict = {
                         "state": state,
                         "merged_at": _parse_dt(rp.get("merged_at")),
-                        "updated_at": _parse_dt(rp.get("updated_at")) or datetime.now(timezone.utc),
+                        "updated_at": _parse_dt(rp.get("updated_at")) or datetime.now(UTC),
                     }
                     if rp.get("merge_commit_sha"):
                         update_vals["merge_commit_sha"] = rp.get("merge_commit_sha")
@@ -441,7 +441,7 @@ class GitHubIngestionService:
                     summary["issues"] += 1
 
             # ── Mark sync time ──────────────────────────────────────────────
-            project_values: dict = {"synced_at": datetime.now(timezone.utc)}
+            project_values: dict = {"synced_at": datetime.now(UTC)}
             if default_branch:
                 project_values["default_branch"] = default_branch
             await self._db.execute(

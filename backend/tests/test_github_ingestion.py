@@ -108,8 +108,8 @@ async def test_ingest_persists_github_issues_without_pull_requests(monkeypatch):
         "html_url": "https://github.com/owner/repo/issues/17",
         "assignee": {"login": "dev"},
         "user": {"login": "reporter"},
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
+        "updated_at": datetime.now(UTC).isoformat(),
     }
     client = SimpleNamespace(
         get_commits=AsyncMock(return_value=[]),

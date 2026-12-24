@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { Bell, LogOut, User } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ThemeToggle } from "@/components/landing/theme-toggle";
 import { useAuthStore } from "@/lib/store";
 import { authApi } from "@/lib/auth-api";
 import { getInitials } from "@/lib/utils";
@@ -25,6 +26,7 @@ export function Header({ title }: HeaderProps) {
     <header className="flex h-14 items-center justify-between border-b bg-card px-6">
       <h1 className="text-sm font-semibold text-foreground">{title}</h1>
       <div className="flex items-center gap-2">
+        <ThemeToggle compact />
         <Button variant="ghost" size="icon" className="text-muted-foreground">
           <Bell className="h-4 w-4" />
         </Button>

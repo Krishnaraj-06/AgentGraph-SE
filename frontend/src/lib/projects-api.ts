@@ -19,4 +19,8 @@ export const projectsApi = {
     const res = await api.get(`/api/v1/workspaces/${workspaceSlug}/projects/${projectId}`);
     return res.data;
   },
+
+  delete: async (workspaceSlug: string, projectId: string): Promise<void> => {
+    await api.delete(`/api/v1/workspaces/${workspaceSlug}/projects/${projectId}`);
+  },
 };

@@ -4,48 +4,109 @@
 
 @layer base {
   :root {
-    --background: 0 0% 100%;
-    --foreground: 224 71.4% 4.1%;
+    color-scheme: light;
+    --background: 40 24% 96%;
+    --foreground: 224 24% 11%;
     --card: 0 0% 100%;
-    --card-foreground: 224 71.4% 4.1%;
+    --card-foreground: 224 24% 11%;
     --popover: 0 0% 100%;
-    --popover-foreground: 224 71.4% 4.1%;
-    --primary: 237 83% 67%;
-    --primary-foreground: 210 20% 98%;
-    --secondary: 220 14.3% 95.9%;
-    --secondary-foreground: 220.9 39.3% 11%;
-    --muted: 220 14.3% 95.9%;
-    --muted-foreground: 220 8.9% 46.1%;
-    --accent: 220 14.3% 95.9%;
-    --accent-foreground: 220.9 39.3% 11%;
-    --destructive: 0 84.2% 60.2%;
-    --destructive-foreground: 210 20% 98%;
-    --border: 220 13% 91%;
-    --input: 220 13% 91%;
-    --ring: 237 83% 67%;
-    --radius: 0.625rem;
+    --popover-foreground: 224 24% 11%;
+    --primary: 222 76% 42%;
+    --primary-foreground: 40 30% 98%;
+    --secondary: 42 18% 92%;
+    --secondary-foreground: 224 24% 15%;
+    --muted: 42 18% 92%;
+    --muted-foreground: 223 12% 41%;
+    --accent: 42 20% 90%;
+    --accent-foreground: 224 24% 11%;
+    --destructive: 9 60% 45%;
+    --destructive-foreground: 40 30% 98%;
+    --border: 42 16% 88%;
+    --input: 42 16% 84%;
+    --ring: 222 76% 42%;
+    --radius: 0.875rem;
+
+    /* Adaptive theme accent tokens (WCAG-safe in light mode) */
+    --theme-cobalt: #1a48ba;
+    --theme-cobalt-soft: rgba(26, 72, 186, 0.1);
+    --theme-teal: #0e6e7d;
+    --theme-teal-soft: rgba(14, 110, 125, 0.1);
+    --theme-indigo: #4b3fa8;
+    --theme-indigo-soft: rgba(75, 63, 168, 0.1);
+    --theme-forest: #166534;
+    --theme-forest-soft: rgba(22, 101, 52, 0.1);
+    --theme-plum: #8a4b76;
+    --theme-plum-soft: rgba(138, 75, 118, 0.1);
+    --theme-amber: #a15808;
+    --theme-amber-soft: rgba(180, 105, 14, 0.12);
+    --theme-crimson: #b8432f;
+    --theme-crimson-soft: rgba(184, 67, 47, 0.1);
+    --theme-steel: #335c67;
+    --theme-steel-soft: rgba(51, 92, 103, 0.1);
+    --theme-slate: #475569;
+    --theme-slate-soft: rgba(71, 85, 105, 0.1);
+    --theme-neutral: #52525b;
+    --theme-neutral-soft: rgba(82, 82, 91, 0.1);
   }
 
   .dark {
-    --background: 224 71.4% 4.1%;
-    --foreground: 210 20% 98%;
-    --card: 224 71.4% 6%;
-    --card-foreground: 210 20% 98%;
-    --popover: 224 71.4% 6%;
-    --popover-foreground: 210 20% 98%;
-    --primary: 237 83% 67%;
-    --primary-foreground: 224 71.4% 4.1%;
-    --secondary: 215 27.9% 16.9%;
-    --secondary-foreground: 210 20% 98%;
-    --muted: 215 27.9% 16.9%;
-    --muted-foreground: 217.9 10.6% 64.9%;
-    --accent: 215 27.9% 16.9%;
-    --accent-foreground: 210 20% 98%;
-    --destructive: 0 62.8% 50%;
-    --destructive-foreground: 210 20% 98%;
-    --border: 215 27.9% 16.9%;
-    --input: 215 27.9% 16.9%;
-    --ring: 237 83% 67%;
+    color-scheme: dark;
+    --background: 222 18% 7%;
+    --foreground: 40 20% 94%;
+    --card: 222 18% 10%;
+    --card-foreground: 40 20% 94%;
+    --popover: 222 18% 10%;
+    --popover-foreground: 40 20% 94%;
+    --primary: 222 86% 64%;
+    --primary-foreground: 222 20% 8%;
+    --secondary: 222 16% 14%;
+    --secondary-foreground: 40 20% 92%;
+    --muted: 222 16% 14%;
+    --muted-foreground: 220 11% 65%;
+    --accent: 222 16% 17%;
+    --accent-foreground: 40 20% 94%;
+    --destructive: 9 72% 60%;
+    --destructive-foreground: 222 20% 8%;
+    --border: 222 15% 17%;
+    --input: 222 15% 19%;
+    --ring: 222 86% 64%;
+
+    /* Adaptive theme accent tokens (WCAG-safe in dark mode) */
+    --theme-cobalt: #82aaff;
+    --theme-cobalt-soft: rgba(130, 170, 255, 0.15);
+    --theme-teal: #5cd6e6;
+    --theme-teal-soft: rgba(92, 214, 230, 0.15);
+    --theme-indigo: #b2a7ff;
+    --theme-indigo-soft: rgba(178, 167, 255, 0.15);
+    --theme-forest: #6ee7a0;
+    --theme-forest-soft: rgba(110, 231, 160, 0.14);
+    --theme-plum: #eb9fd1;
+    --theme-plum-soft: rgba(235, 159, 209, 0.15);
+    --theme-amber: #f3b562;
+    --theme-amber-soft: rgba(243, 181, 98, 0.15);
+    --theme-crimson: #f69382;
+    --theme-crimson-soft: rgba(246, 147, 130, 0.15);
+    --theme-steel: #8ecae6;
+    --theme-steel-soft: rgba(142, 202, 230, 0.15);
+    --theme-slate: #cbd5e1;
+    --theme-slate-soft: rgba(203, 213, 225, 0.14);
+    --theme-neutral: #a1a1aa;
+    --theme-neutral-soft: rgba(161, 161, 170, 0.14);
+  }
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-fade-in,
+  .animate-slide-in-left,
+  .skeleton {
+    animation: none !important;
   }
 }
 
@@ -87,4 +148,16 @@
   );
   background-size: 200% 100%;
   @apply animate-shimmer rounded-md;
+}
+
+@keyframes graph-flow {
+  to {
+    stroke-dashoffset: -32;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .animate-graph-flow {
+    animation: graph-flow 1.4s linear infinite;
+  }
 }

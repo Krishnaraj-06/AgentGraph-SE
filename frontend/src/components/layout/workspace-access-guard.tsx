@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Alert } from "@/components/ui/alert";
 import { authApi } from "@/lib/auth-api";
+import { useAuthStore } from "@/lib/store";
 
 interface WorkspaceAccessGuardProps {
   children: React.ReactNode;
@@ -15,31 +16,50 @@ export function WorkspaceAccessGuard({
   workspaceSlug,
 }: WorkspaceAccessGuardProps) {
   const router = useRouter();
-  const [authorized, setAuthorized] = useState(false);
+  const { workspace, verifiedWorkspaceSlugs, addVerifiedWorkspace, setWorkspace } =
+    useAuthStore();
+
+  // Instant check: If workspace is already verified in store, authorize immediately
+  const isInitiallyAuthorized =
+    workspace?.slug === workspaceSlug ||
+    verifiedWorkspaceSlugs.includes(workspaceSlug);
+
+  const [authorized, setAuthorized] = useState(isInitiallyAuthorized);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    // If already verified, do not block or show spinner
+    if (isInitiallyAuthorized) {
+      setAuthorized(true);
+      return;
+    }
+
     let active = true;
 
-    authApi.listWorkspaces()
+    authApi
+      .listWorkspaces()
       .then((workspaces) => {
         if (!active) return;
 
-        if (workspaces.some((workspace) => workspace.slug === workspaceSlug)) {
+        const targetWorkspace = workspaces.find((w) => w.slug === workspaceSlug);
+        if (targetWorkspace) {
+          addVerifiedWorkspace(workspaceSlug);
+          setWorkspace(targetWorkspace);
           setAuthorized(true);
           return;
         }
 
-        const nextPath = workspaces.length > 0
-          ? `/${workspaces[0].slug}/overview`
-          : "/workspace";
+        const nextPath =
+          workspaces.length > 0
+            ? `/${workspaces[0].slug}/overview`
+            : "/workspace";
         router.replace(nextPath);
       })
       .catch((err: unknown) => {
         if (!active) return;
 
-        const status = (err as { response?: { status?: number } })
-          ?.response?.status;
+        const status = (err as { response?: { status?: number } })?.response
+          ?.status;
         if (status === 401 || status === 403) {
           router.replace("/login");
           return;
@@ -51,7 +71,13 @@ export function WorkspaceAccessGuard({
     return () => {
       active = false;
     };
-  }, [router, workspaceSlug]);
+  }, [
+    router,
+    workspaceSlug,
+    isInitiallyAuthorized,
+    addVerifiedWorkspace,
+    setWorkspace,
+  ]);
 
   if (authorized) return children;
 

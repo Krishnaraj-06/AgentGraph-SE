@@ -4,12 +4,14 @@ import uuid
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
-from app.ingestion.github_client import GitHubClient
-from app.models.engineering import Project, Commit, PullRequest
+from app.ingestion.github_client import GitHubClient, GitHubRateLimitError
+from app.models.engineering import Project, Commit, PullRequest, Issue
 from app.models.workspace import Integration
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+RATE_LIMIT_RESERVE_DEFAULT = 25
 
 
 def _parse_dt(val: str | None) -> datetime | None:
@@ -27,13 +29,34 @@ class GitHubIngestionService:
         client: GitHubClient,
         repo_full_name: str,
         commits: list[dict],
+        *,
+        reserve_quota: int = RATE_LIMIT_RESERVE_DEFAULT,
+        batch_size: int = 25,
     ) -> list[dict]:
-        semaphore = asyncio.Semaphore(10)
+        semaphore = asyncio.Semaphore(6)
+        rate_limited = False
 
         async def fetch(sha: str) -> dict:
+            nonlocal rate_limited
+            if rate_limited:
+                return {}
             async with semaphore:
+                if rate_limited:
+                    return {}
+                remaining = getattr(client, "rate_limit_remaining", None)
+                if isinstance(remaining, int) and remaining <= reserve_quota:
+                    rate_limited = True
+                    return {}
                 try:
                     return await client.get_commit_detail(repo_full_name, sha)
+                except GitHubRateLimitError:
+                    rate_limited = True
+                    logger.warning(
+                        "Hit GitHub rate limit while fetching commit %s in %s; stopping detail batch cleanly.",
+                        sha,
+                        repo_full_name,
+                    )
+                    return {}
                 except Exception:
                     logger.warning(
                         "Could not fetch details for commit %s in %s",
@@ -43,7 +66,154 @@ class GitHubIngestionService:
                     )
                     return {}
 
-        return await asyncio.gather(*(fetch(commit["sha"]) for commit in commits))
+        all_details: list[dict] = []
+        for idx in range(0, len(commits), batch_size):
+            batch = commits[idx : idx + batch_size]
+            if rate_limited:
+                all_details.extend({} for _ in batch)
+                continue
+            remaining = getattr(client, "rate_limit_remaining", None)
+            if isinstance(remaining, int) and remaining <= reserve_quota:
+                rate_limited = True
+                logger.info(
+                    "Pausing commit-detail fetch for %s at GitHub rate limit reserve (%s remaining <= %s).",
+                    repo_full_name,
+                    remaining,
+                    reserve_quota,
+                )
+                all_details.extend({} for _ in batch)
+                continue
+
+            batch_results = await asyncio.gather(*(fetch(commit["sha"]) for commit in batch))
+            all_details.extend(batch_results)
+
+            if idx + batch_size < len(commits) and not rate_limited:
+                await asyncio.sleep(0.15)
+
+        return all_details
+
+    async def backfill_missing_commit_files(
+        self,
+        project: Project,
+        token: str,
+        *,
+        reserve_quota: int = RATE_LIMIT_RESERVE_DEFAULT,
+        batch_size: int = 25,
+    ) -> dict:
+        """
+        Fetch changed_files for commits where changed_files IS NULL and commit_shas
+        for PRs where commit_shas IS NULL, respecting GitHub rate limits.
+        """
+        repo_full_name = project.github_repo_full_name
+        if not repo_full_name:
+            raise ValueError("Project has no GitHub repo linked")
+
+        missing_res = await self._db.execute(
+            select(Commit)
+            .where(Commit.project_id == project.id, Commit.changed_files.is_(None))
+            .order_by(Commit.committed_at.desc())
+        )
+        missing_rows = missing_res.scalars().all()
+
+        # Deduplicate by SHA so duplicate rows share one GitHub API request
+        unique_shas: list[str] = []
+        seen_shas: set[str] = set()
+        for row in missing_rows:
+            if row.sha not in seen_shas:
+                seen_shas.add(row.sha)
+                unique_shas.append(row.sha)
+
+        prs_res = await self._db.execute(
+            select(PullRequest).where(
+                PullRequest.project_id == project.id,
+                PullRequest.commit_shas.is_(None),
+            )
+        )
+        missing_prs = prs_res.scalars().all()
+
+        if not unique_shas and not missing_prs:
+            return {
+                "commits_updated": 0,
+                "prs_updated": 0,
+                "remaining_missing_commits": 0,
+                "rate_limit_remaining": None,
+                "rate_limit_reset": None,
+                "stopped_for_rate_limit": False,
+            }
+
+        client = GitHubClient(token)
+        commits_updated = 0
+        prs_updated = 0
+        stopped_for_rate_limit = False
+
+        try:
+            if unique_shas:
+                details = await self._get_commit_details(
+                    client,
+                    repo_full_name,
+                    [{"sha": sha} for sha in unique_shas],
+                    reserve_quota=reserve_quota,
+                    batch_size=batch_size,
+                )
+                for sha, detail in zip(unique_shas, details):
+                    if not detail:
+                        stopped_for_rate_limit = True
+                        continue
+                    changed_files = [
+                        f["filename"] for f in detail.get("files", []) if f.get("filename")
+                    ]
+                    stats = detail.get("stats", {}) or {}
+                    gh_login = (detail.get("author") or {}).get("login")
+                    values: dict = {
+                        "changed_files": json.dumps(changed_files),
+                        "additions": stats.get("additions", 0),
+                        "deletions": stats.get("deletions", 0),
+                    }
+                    await self._db.execute(
+                        update(Commit)
+                        .where(Commit.project_id == project.id, Commit.sha == sha)
+                        .values(**values)
+                    )
+                    if gh_login:
+                        await self._db.execute(
+                            update(Commit)
+                            .where(
+                                Commit.project_id == project.id,
+                                Commit.sha == sha,
+                                Commit.author_login.is_(None),
+                            )
+                            .values(author_login=gh_login)
+                        )
+                    commits_updated += 1
+
+            for pr in missing_prs:
+                remaining = getattr(client, "rate_limit_remaining", None)
+                if isinstance(remaining, int) and remaining <= reserve_quota:
+                    stopped_for_rate_limit = True
+                    break
+                try:
+                    raw_pr_commits = await client.get_pr_commits(repo_full_name, pr.number)
+                    shas = [c["sha"] for c in raw_pr_commits if c.get("sha")]
+                    pr.commit_shas = json.dumps(shas)
+                    prs_updated += 1
+                except GitHubRateLimitError:
+                    stopped_for_rate_limit = True
+                    break
+                except Exception:
+                    logger.warning("Could not fetch PR #%s commits in %s", pr.number, repo_full_name)
+
+            await self._db.flush()
+            remaining_missing = len(unique_shas) - commits_updated
+            return {
+                "commits_updated": commits_updated,
+                "prs_updated": prs_updated,
+                "remaining_missing_commits": max(0, remaining_missing),
+                "rate_limit_remaining": getattr(client, "rate_limit_remaining", None),
+                "rate_limit_reset": getattr(client, "rate_limit_reset", None),
+                "stopped_for_rate_limit": stopped_for_rate_limit,
+            }
+        finally:
+            await client.close()
 
     async def ingest(self, project: Project, token: str) -> dict:
         """
@@ -55,13 +225,26 @@ class GitHubIngestionService:
             raise ValueError("Project has no GitHub repo linked")
 
         client = GitHubClient(token)
-        summary = {"commits": 0, "pull_requests": 0, "skipped_commits": 0}
+        summary = {"commits": 0, "pull_requests": 0, "issues": 0, "skipped_commits": 0}
 
         try:
+            default_branch = project.default_branch
+            if hasattr(client, "get_repo"):
+                try:
+                    repo_meta = await client.get_repo(repo_full_name)
+                    if repo_meta and repo_meta.get("default_branch"):
+                        default_branch = repo_meta["default_branch"]
+                except Exception:
+                    logger.warning("Could not fetch repo metadata for %s", repo_full_name)
+
             # ── Commits ────────────────────────────────────────────────────
             logger.info("Ingesting commits for %s", repo_full_name)
             since = project.synced_at  # incremental sync
-            raw_commits = await client.get_commits(repo_full_name, since=since)
+            raw_commits = await client.get_commits(
+                repo_full_name,
+                branch=default_branch or "HEAD",
+                since=since,
+            )
 
             existing_shas = set()
             if raw_commits:
@@ -71,29 +254,44 @@ class GitHubIngestionService:
                 existing_shas = {r[0] for r in result.fetchall()}
 
             new_commits = []
+            login_updates: dict[str, str] = {}
             for rc in raw_commits:
                 sha = rc["sha"]
+                gh_login = (rc.get("author") or {}).get("login")
                 if sha in existing_shas:
                     summary["skipped_commits"] += 1
+                    if gh_login:
+                        login_updates[sha] = gh_login
                     continue
                 existing_shas.add(sha)
                 new_commits.append(rc)
 
-            # Fetch details concurrently for recent commits to keep large syncs responsive.
-            detailed_commits = new_commits[:100]
+            if login_updates:
+                for sha, gh_login in login_updates.items():
+                    await self._db.execute(
+                        update(Commit)
+                        .where(
+                            Commit.project_id == project.id,
+                            Commit.sha == sha,
+                            Commit.author_login.is_(None),
+                        )
+                        .values(author_login=gh_login)
+                    )
+
+            # Fetch details in rate-limit-aware batches without truncating older commits.
             details = await self._get_commit_details(
                 client,
                 repo_full_name,
-                detailed_commits,
+                new_commits,
             )
             details_by_sha = {
                 commit["sha"]: detail
-                for commit, detail in zip(detailed_commits, details)
+                for commit, detail in zip(new_commits, details)
             }
 
             for rc in new_commits:
                 sha = rc["sha"]
-                detail = details_by_sha.get(sha, {})
+                detail = details_by_sha.get(sha) or {}
                 additions = detail.get("stats", {}).get("additions", 0)
                 deletions = detail.get("stats", {}).get("deletions", 0)
                 changed_files = [
@@ -101,19 +299,25 @@ class GitHubIngestionService:
                     for file in detail.get("files", [])
                     if file.get("filename")
                 ]
+                has_detail = bool(detail)
                 commit_data = rc.get("commit", {})
                 author = commit_data.get("author", {})
+                github_author = rc.get("author") or {}
+                parents = rc.get("parents")
                 commit = Commit(
                     project_id=project.id,
                     sha=sha,
                     message=commit_data.get("message", "")[:5000],
                     author_name=author.get("name", "Unknown"),
                     author_email=author.get("email", ""),
-                    branch=None,  # enriched separately if needed
+                    author_login=github_author.get("login"),
+                    branch=default_branch,
+                    on_default_branch=True,
+                    parent_count=len(parents) if isinstance(parents, list) else None,
                     committed_at=_parse_dt(author.get("date")) or datetime.now(timezone.utc),
                     additions=additions,
                     deletions=deletions,
-                    changed_files=json.dumps(changed_files) if changed_files else None,
+                    changed_files=json.dumps(changed_files) if has_detail else None,
                 )
                 self._db.add(commit)
                 summary["commits"] += 1
@@ -136,15 +340,24 @@ class GitHubIngestionService:
                     state = "merged"
 
                 if number in existing_pr_numbers:
-                    # Update state for existing PRs (they may have been merged/closed)
+                    # Update state, merge SHA, and review count for existing PRs
+                    update_vals: dict = {
+                        "state": state,
+                        "merged_at": _parse_dt(rp.get("merged_at")),
+                        "updated_at": _parse_dt(rp.get("updated_at")) or datetime.now(timezone.utc),
+                    }
+                    if rp.get("merge_commit_sha"):
+                        update_vals["merge_commit_sha"] = rp.get("merge_commit_sha")
+                    if hasattr(client, "get_pr_reviews"):
+                        try:
+                            refreshed_reviews = await client.get_pr_reviews(repo_full_name, number)
+                            update_vals["review_count"] = len(refreshed_reviews)
+                        except Exception:
+                            pass
                     await self._db.execute(
                         update(PullRequest)
                         .where(PullRequest.project_id == project.id, PullRequest.number == number)
-                        .values(
-                            state=state,
-                            merged_at=_parse_dt(rp.get("merged_at")),
-                            updated_at=_parse_dt(rp.get("updated_at")) or datetime.now(timezone.utc),
-                        )
+                        .values(**update_vals)
                     )
                     continue
 
@@ -153,6 +366,14 @@ class GitHubIngestionService:
                     reviews = await client.get_pr_reviews(repo_full_name, number)
                 except Exception:
                     pass
+
+                pr_commit_shas: list[str] | None = None
+                if hasattr(client, "get_pr_commits"):
+                    try:
+                        raw_pr_commits = await client.get_pr_commits(repo_full_name, number)
+                        pr_commit_shas = [c["sha"] for c in raw_pr_commits if c.get("sha")]
+                    except Exception:
+                        pr_commit_shas = None
 
                 pr = PullRequest(
                     project_id=project.id,
@@ -167,15 +388,65 @@ class GitHubIngestionService:
                     updated_at=_parse_dt(rp.get("updated_at")) or datetime.now(timezone.utc),
                     merged_at=_parse_dt(rp.get("merged_at")),
                     review_count=len(reviews),
+                    commit_shas=json.dumps(pr_commit_shas) if pr_commit_shas is not None else None,
+                    merge_commit_sha=rp.get("merge_commit_sha"),
                 )
                 self._db.add(pr)
                 summary["pull_requests"] += 1
 
+            # ── GitHub Issues ──────────────────────────────────────────────
+            logger.info("Ingesting issues for %s", repo_full_name)
+            raw_issues = await client.get_issues(repo_full_name, state="all")
+            if raw_issues:
+                result = await self._db.execute(
+                    select(Issue).where(
+                        Issue.project_id == project.id,
+                        Issue.source == "github",
+                    )
+                )
+                existing_issues = {
+                    issue.external_id: issue for issue in result.scalars().all()
+                }
+                for raw_issue in raw_issues:
+                    external_id = str(raw_issue["number"])
+                    issue = existing_issues.get(external_id)
+                    state = raw_issue.get("state", "open")
+                    values = {
+                        "issue_key": f"#{external_id}",
+                        "summary": (raw_issue.get("title") or "")[:500],
+                        "description": (raw_issue.get("body") or "")[:10000] or None,
+                        "status": state,
+                        "priority": None,
+                        "issue_type": "issue",
+                        "url": raw_issue.get("html_url"),
+                        "assignee": (raw_issue.get("assignee") or {}).get("login"),
+                        "reporter": (raw_issue.get("user") or {}).get("login"),
+                        "created_at": _parse_dt(raw_issue.get("created_at")),
+                        "updated_at": _parse_dt(raw_issue.get("updated_at")),
+                        "is_closed": state == "closed",
+                    }
+                    if issue:
+                        for key, value in values.items():
+                            setattr(issue, key, value)
+                    else:
+                        self._db.add(
+                            Issue(
+                                project_id=project.id,
+                                source="github",
+                                external_id=external_id,
+                                **values,
+                            )
+                        )
+                    summary["issues"] += 1
+
             # ── Mark sync time ──────────────────────────────────────────────
+            project_values: dict = {"synced_at": datetime.now(timezone.utc)}
+            if default_branch:
+                project_values["default_branch"] = default_branch
             await self._db.execute(
                 update(Project)
                 .where(Project.id == project.id)
-                .values(synced_at=datetime.now(timezone.utc))
+                .values(**project_values)
             )
             await self._db.flush()
             logger.info("Ingestion complete for %s: %s", repo_full_name, summary)

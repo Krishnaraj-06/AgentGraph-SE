@@ -7,7 +7,7 @@ from sqlalchemy.sql import text
 
 from app.db.postgres import get_db
 from app.models.workspace import User, Integration
-from app.models.engineering import Project, Commit, PullRequest
+from app.models.engineering import Project, Commit, PullRequest, Issue
 from app.ingestion.github_client import GitHubClient
 from app.ingestion.github_ingestion import GitHubIngestionService
 from app.schemas.github import (
@@ -190,6 +190,7 @@ async def trigger_sync(
     service = GitHubIngestionService(db)
     try:
         summary = await service.ingest(project, integration.access_token)
+        await service.backfill_missing_commit_files(project, integration.access_token)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -199,6 +200,7 @@ async def trigger_sync(
         project_id=project.id,
         commits_ingested=summary["commits"],
         prs_ingested=summary["pull_requests"],
+        issues_ingested=summary["issues"],
         skipped_commits=summary["skipped_commits"],
         synced_at=datetime.now(timezone.utc),
     )
@@ -230,6 +232,9 @@ async def sync_status(
     pr_count = await db.scalar(
         select(func.count()).where(PullRequest.project_id == project.id)
     )
+    issue_count = await db.scalar(
+        select(func.count()).where(Issue.project_id == project.id)
+    )
 
     return SyncStatusResponse(
         project_id=project.id,
@@ -237,4 +242,5 @@ async def sync_status(
         synced_at=project.synced_at,
         commit_count=commit_count or 0,
         pr_count=pr_count or 0,
+        issue_count=issue_count or 0,
     )

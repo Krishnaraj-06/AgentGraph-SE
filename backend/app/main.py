@@ -4,6 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
+from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.core.logging import setup_logging
@@ -23,6 +24,24 @@ async def lifespan(app: FastAPI):
     # Startup
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(
+            text("ALTER TABLE projects ADD COLUMN IF NOT EXISTS default_branch VARCHAR(120)")
+        )
+        await conn.execute(
+            text("ALTER TABLE commits ADD COLUMN IF NOT EXISTS author_login VARCHAR(200)")
+        )
+        await conn.execute(
+            text("ALTER TABLE commits ADD COLUMN IF NOT EXISTS on_default_branch BOOLEAN")
+        )
+        await conn.execute(
+            text("ALTER TABLE commits ADD COLUMN IF NOT EXISTS parent_count INTEGER")
+        )
+        await conn.execute(
+            text("ALTER TABLE pull_requests ADD COLUMN IF NOT EXISTS commit_shas TEXT")
+        )
+        await conn.execute(
+            text("ALTER TABLE pull_requests ADD COLUMN IF NOT EXISTS merge_commit_sha VARCHAR(40)")
+        )
     await ensure_collection()
     yield
     # Shutdown

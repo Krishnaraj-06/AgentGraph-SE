@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion, AnimatePresence } from "framer-motion";
 import { Github, CheckCircle2, ChevronDown, ChevronUp, Lock, Star, ExternalLink } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -16,22 +17,25 @@ interface GitHubConnectCardProps {
 }
 
 export function GitHubConnectCard({ workspaceSlug }: GitHubConnectCardProps) {
+  const queryClient = useQueryClient();
   const [token, setToken] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [connected, setConnected] = useState(false);
-  const [username, setUsername] = useState<string | null>(null);
+  const [forceReconnect, setForceReconnect] = useState(false);
   const [repos, setRepos] = useState<GitHubRepo[]>([]);
   const [showRepos, setShowRepos] = useState(false);
 
-  useEffect(() => {
-    githubApi.status(workspaceSlug).then((s) => {
-      if (s.connected) {
-        setConnected(true);
-        setUsername(s.github_username ?? null);
-      }
-    });
-  }, [workspaceSlug]);
+  const { data: ghStatus } = useQuery({
+    queryKey: ["github-status", workspaceSlug],
+    queryFn: () => githubApi.status(workspaceSlug),
+  });
+
+  const connected = !forceReconnect && !!ghStatus?.connected;
+  const username = ghStatus?.github_username ?? null;
+
+  const setConnected = (val: boolean) => {
+    setForceReconnect(!val);
+  };
 
   const handleConnect = async () => {
     if (!token.trim()) return;
@@ -39,8 +43,11 @@ export function GitHubConnectCard({ workspaceSlug }: GitHubConnectCardProps) {
     setError(null);
     try {
       const res: GitHubConnectResponse = await githubApi.connect(workspaceSlug, token.trim());
-      setConnected(true);
-      setUsername(res.github_username);
+      setForceReconnect(false);
+      queryClient.setQueryData(["github-status", workspaceSlug], {
+        connected: true,
+        github_username: res.github_username,
+      });
       setRepos(res.repos);
       setShowRepos(true);
       setToken("");

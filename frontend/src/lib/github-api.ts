@@ -22,12 +22,14 @@ export interface SyncStatus {
   synced_at: string | null;
   commit_count: number;
   pr_count: number;
+  issue_count: number;
 }
 
 export interface SyncResult {
   project_id: string;
   commits_ingested: number;
   prs_ingested: number;
+  issues_ingested: number;
   skipped_commits: number;
   synced_at: string;
 }

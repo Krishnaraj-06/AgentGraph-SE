@@ -4,10 +4,10 @@ import { AlertCircle, Info, CheckCircle2, AlertTriangle } from "lucide-react";
 type Variant = "info" | "success" | "warning" | "error";
 
 const config: Record<Variant, { icon: React.ElementType; classes: string }> = {
-  info: { icon: Info, classes: "bg-blue-50 border-blue-200 text-blue-800 dark:bg-blue-950/30 dark:border-blue-800 dark:text-blue-300" },
-  success: { icon: CheckCircle2, classes: "bg-green-50 border-green-200 text-green-800 dark:bg-green-950/30 dark:border-green-800 dark:text-green-300" },
-  warning: { icon: AlertTriangle, classes: "bg-amber-50 border-amber-200 text-amber-800 dark:bg-amber-950/30 dark:border-amber-800 dark:text-amber-300" },
-  error: { icon: AlertCircle, classes: "bg-red-50 border-red-200 text-red-800 dark:bg-red-950/30 dark:border-red-800 dark:text-red-300" },
+  info: { icon: Info, classes: "bg-[#1a48ba]/8 border-[#1a48ba]/25 text-[#173c99] dark:bg-[#5482f4]/12 dark:border-[#5482f4]/30 dark:text-[#c0d1fd]" },
+  success: { icon: CheckCircle2, classes: "bg-[#166534]/8 border-[#166534]/25 text-[#166534] dark:bg-[#2ea86f]/12 dark:border-[#2ea86f]/30 dark:text-[#a7f3d0]" },
+  warning: { icon: AlertTriangle, classes: "bg-[#b4690e]/8 border-[#b4690e]/25 text-[#92540a] dark:bg-[#e09a3e]/12 dark:border-[#e09a3e]/30 dark:text-[#fde68a]" },
+  error: { icon: AlertCircle, classes: "bg-[#b8432f]/8 border-[#b8432f]/25 text-[#9a3423] dark:bg-[#e36d56]/12 dark:border-[#e36d56]/30 dark:text-[#fecaca]" },
 };
 
 interface AlertProps {

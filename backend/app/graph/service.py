@@ -3,19 +3,21 @@ Graph construction service — builds Neo4j knowledge graph from Postgres data.
 """
 
 import json
+import re
 from datetime import datetime
-from typing import Any
+from typing import Any, Awaitable, Callable
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from app.db.neo4j import get_neo4j_driver, run_query
-from app.models.engineering import Project, Commit, PullRequest
+from app.models.engineering import Project, Commit, PullRequest, Issue
 from app.graph.schema import CYPHER_TEMPLATES, NodeLabel, RelationType
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
 
 GRAPH_WRITE_BATCH_SIZE = 500
+ISSUE_REFERENCE_PATTERN = re.compile(r"(?<![\w])(?:[A-Z][A-Z0-9]+-\d+|#\d+)(?!\w)", re.IGNORECASE)
 
 
 class GraphConstructionService:
@@ -69,6 +71,8 @@ class GraphConstructionService:
                 title = f"Pull request #{properties.get('number', '')}".strip()
             elif label == "Commit":
                 title = title.splitlines()[0][:80]
+            elif label == "Issue":
+                title = str(properties.get("summary") or properties.get("issue_key") or "Issue")
 
             nodes_by_id[node_id] = {
                 "id": node_id,
@@ -92,7 +96,11 @@ class GraphConstructionService:
             "relationships": relationships,
         }
 
-    async def build_project_graph(self, project_id: str) -> dict[str, int]:
+    async def build_project_graph(
+        self,
+        project_id: str,
+        progress_callback: Callable[[int, str, str], Awaitable[None]] | None = None,
+    ) -> dict[str, int]:
         """
         Build complete graph for a project from Postgres data.
         Returns counts of nodes and relationships created.
@@ -106,6 +114,8 @@ class GraphConstructionService:
         project = result.scalar_one_or_none()
         if not project:
             raise ValueError(f"Project {project_id} not found")
+        if progress_callback:
+            await progress_callback(2, "loading", "Loading project data")
         
         stats = {
             "projects": 0,
@@ -114,13 +124,66 @@ class GraphConstructionService:
             "files": 0,
             "branches": 0,
             "pull_requests": 0,
+            "issues": 0,
             "relationships": 0,
         }
         
         # 1. Create project node
         await self._create_project_node(project)
         stats["projects"] = 1
-        
+        if progress_callback:
+            await progress_callback(4, "project", "Created project node")
+        project_id_str = str(project.id)
+
+        issue_result = await self._db.execute(
+            select(Issue).where(Issue.project_id == project_id)
+        )
+        issues = issue_result.scalars().all()
+        issue_lookup = {issue.issue_key.casefold(): issue for issue in issues}
+        issue_nodes = [
+            {
+                "id": f"{project_id_str}:{issue.source}:{issue.external_id}",
+                "project_id": project_id_str,
+                "source": issue.source,
+                "issue_key": issue.issue_key,
+                "summary": issue.summary[:500],
+                "status": issue.status,
+                "priority": issue.priority or "",
+                "url": issue.url or "",
+                "is_closed": issue.is_closed,
+            }
+            for issue in issues
+        ]
+        await self._run_batched(
+            """
+            UNWIND $rows AS row
+            MERGE (i:Issue {id: row.id})
+            SET i.project_id = row.project_id,
+                i.source = row.source,
+                i.issue_key = row.issue_key,
+                i.summary = row.summary,
+                i.status = row.status,
+                i.priority = row.priority,
+                i.url = row.url,
+                i.is_closed = row.is_closed,
+                i.updated_at = datetime()
+            """,
+            issue_nodes,
+        )
+        await self._run_batched(
+            """
+            UNWIND $rows AS row
+            MATCH (i:Issue {id: row.id})
+            MATCH (p:Project {id: row.project_id})
+            MERGE (i)-[:BELONGS_TO]->(p)
+            """,
+            issue_nodes,
+        )
+        stats["issues"] = len(issues)
+        stats["relationships"] += len(issues)
+        if progress_callback:
+            await progress_callback(5, "issues", f"Loaded {len(issues)} issues")
+
         # 2. Load and process commits in bounded Neo4j writes.
         commits_result = await self._db.execute(
             select(Commit).where(Commit.project_id == project_id)
@@ -129,7 +192,6 @@ class GraphConstructionService:
 
         developers_seen = set()
         files_seen = set()
-        project_id_str = str(project.id)
         for offset in range(0, len(commits), GRAPH_WRITE_BATCH_SIZE):
             commit_batch = commits[offset:offset + GRAPH_WRITE_BATCH_SIZE]
             commit_nodes = []
@@ -138,6 +200,7 @@ class GraphConstructionService:
             authored_edges = []
             project_edges = []
             file_edges = []
+            issue_edges = []
 
             for commit in commit_batch:
                 commit_nodes.append(
@@ -160,6 +223,14 @@ class GraphConstructionService:
                 project_edges.append({"sha": commit.sha, "project_id": project_id_str})
                 stats["commits"] += 1
                 stats["relationships"] += 2
+                issue_edges.extend(
+                    self._issue_reference_edges(
+                        commit.message,
+                        commit.sha,
+                        project_id_str,
+                        issue_lookup,
+                    )
+                )
 
                 if commit.author_email not in developers_seen:
                     developers_seen.add(commit.author_email)
@@ -254,12 +325,36 @@ class GraphConstructionService:
                 """,
                 file_edges,
             )
+            await self._run_batched(
+                """
+                UNWIND $rows AS row
+                MATCH (c:Commit {sha: row.reference_id})
+                MATCH (i:Issue {id: row.issue_id})
+                MERGE (c)-[:REFERENCES]->(i)
+                """,
+                issue_edges,
+            )
+            stats["relationships"] += len(issue_edges)
+            if progress_callback:
+                progress = 5 + int(
+                    65 * min(offset + len(commit_batch), len(commits)) / max(len(commits), 1)
+                )
+                await progress_callback(
+                    progress,
+                    "commits",
+                    f"Processed {min(offset + len(commit_batch), len(commits))} of {len(commits)} commits",
+                )
+
+        if progress_callback and not commits:
+            await progress_callback(70, "commits", "No commits to process")
 
         # 3. Load and process pull requests in bounded Neo4j writes.
         prs_result = await self._db.execute(
             select(PullRequest).where(PullRequest.project_id == project_id)
         )
         prs = prs_result.scalars().all()
+        if progress_callback:
+            await progress_callback(72, "pull_requests", "Building pull request relationships")
 
         branches_seen = set()
         for offset in range(0, len(prs), GRAPH_WRITE_BATCH_SIZE):
@@ -270,6 +365,7 @@ class GraphConstructionService:
             created_pr_edges = []
             project_pr_edges = []
             branch_edges = []
+            issue_edges = []
 
             for pr in pr_batch:
                 pr_nodes.append(
@@ -301,6 +397,14 @@ class GraphConstructionService:
                 )
                 project_pr_edges.append(
                     {"number": pr.number, "project_id": project_id_str}
+                )
+                issue_edges.extend(
+                    self._issue_reference_edges(
+                        f"{pr.title}\n{pr.body or ''}",
+                        pr.number,
+                        project_id_str,
+                        issue_lookup,
+                    )
                 )
                 stats["pull_requests"] += 1
                 stats["relationships"] += 2
@@ -387,13 +491,63 @@ class GraphConstructionService:
                 """,
                 branch_edges,
             )
+            await self._run_batched(
+                """
+                UNWIND $rows AS row
+                MATCH (pr:PullRequest {number: row.reference_id, project_id: row.project_id})
+                MATCH (i:Issue {id: row.issue_id})
+                MERGE (pr)-[:REFERENCES]->(i)
+                """,
+                issue_edges,
+            )
+            stats["relationships"] += len(issue_edges)
+            if progress_callback:
+                progress = 72 + int(
+                    17 * min(offset + len(pr_batch), len(prs)) / max(len(prs), 1)
+                )
+                await progress_callback(
+                    progress,
+                    "pull_requests",
+                    f"Processed {min(offset + len(pr_batch), len(prs))} of {len(prs)} pull requests",
+                )
+
+        if progress_callback and not prs:
+            await progress_callback(89, "pull_requests", "No pull requests to process")
 
         # 4. Create collaboration edges between developers who worked on same files.
-        await self._create_collaboration_edges(commits, str(project.id))
+        if progress_callback:
+            await progress_callback(90, "collaboration", "Building collaboration links")
+        await self._create_collaboration_edges(str(project.id))
         stats["relationships"] += 1  # approximate — actual count varies
+        if progress_callback:
+            await progress_callback(98, "finalizing", "Finalizing graph")
         
         logger.info("Graph construction complete for project %s: %s", project_id, stats)
         return stats
+
+    @staticmethod
+    def _issue_reference_edges(
+        text: str,
+        entity_id: str | int,
+        project_id: str,
+        issue_lookup: dict[str, Issue],
+    ) -> list[dict[str, Any]]:
+        references = {
+            match.group(0).casefold()
+            for match in ISSUE_REFERENCE_PATTERN.finditer(text)
+        }
+        rows = []
+        for reference in references:
+            issue = issue_lookup.get(reference)
+            if issue:
+                rows.append(
+                    {
+                        "reference_id": entity_id,
+                        "project_id": project_id,
+                        "issue_id": f"{project_id}:{issue.source}:{issue.external_id}",
+                    }
+                )
+        return rows
 
     async def _run_batched(
         self,
@@ -511,54 +665,22 @@ class GraphConstructionService:
             },
         )
     
-    async def _create_collaboration_edges(self, commits: list[Commit], project_id: str):
+    async def _create_collaboration_edges(self, project_id: str):
         """
-        Create WORKED_WITH edges between developers who modified the same files.
+        Aggregate developer collaboration inside Neo4j instead of materializing
+        every developer pair in Python.
         """
-        # Build file -> developers map
-        file_to_devs: dict[str, set[str]] = {}
-        
-        for commit in commits:
-            if not commit.changed_files:
-                continue
-            try:
-                file_paths = json.loads(commit.changed_files)
-                for path in file_paths:
-                    if path not in file_to_devs:
-                        file_to_devs[path] = set()
-                    file_to_devs[path].add(commit.author_email)
-            except json.JSONDecodeError:
-                pass
-        
-        # Create edges for each pair of developers who worked on same file
-        collaborations = set()
-        for path, devs in file_to_devs.items():
-            dev_list = list(devs)
-            for i, dev1 in enumerate(dev_list):
-                for dev2 in dev_list[i + 1:]:
-                    pair = tuple(sorted([dev1, dev2]))
-                    collaborations.add(pair)
-        
-        collaboration_rows = [
-            {
-                "dev1_email": dev1_email,
-                "dev2_email": dev2_email,
-                "timestamp": datetime.now().isoformat(),
-            }
-            for dev1_email, dev2_email in collaborations
-        ]
-        await self._run_batched(
+        await run_query(
             """
-            UNWIND $rows AS row
-            MATCH (d1:Developer {email: row.dev1_email})
-            MATCH (d2:Developer {email: row.dev2_email})
-            WHERE d1 <> d2
+            MATCH (d1:Developer)-[:AUTHORED]->(:Commit)-[:MODIFIED]->(f:File)
+                  <-[:MODIFIED]-(:Commit)<-[:AUTHORED]-(d2:Developer)
+            WHERE f.project_id = $project_id AND d1.email < d2.email
+            WITH d1, d2, count(DISTINCT f) AS shared_files
             MERGE (d1)-[w:WORKED_WITH]-(d2)
-            ON CREATE SET w.count = 1, w.first_interaction = datetime(row.timestamp)
-            ON MATCH SET w.count = w.count + 1,
-                         w.last_interaction = datetime(row.timestamp)
+            ON CREATE SET w.first_interaction = datetime()
+            SET w.count = shared_files, w.last_interaction = datetime()
             """,
-            collaboration_rows,
+            {"project_id": project_id},
         )
     
     async def delete_project_graph(self, project_id: str):

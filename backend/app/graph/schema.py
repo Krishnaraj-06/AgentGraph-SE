@@ -13,6 +13,7 @@ class NodeLabel(str, Enum):
     FILE = "File"
     PROJECT = "Project"
     BRANCH = "Branch"
+    ISSUE = "Issue"
 
 
 class RelationType(str, Enum):
@@ -28,6 +29,7 @@ class RelationType(str, Enum):
     INCLUDES_COMMIT = "INCLUDES_COMMIT"
     CHANGED_IN = "CHANGED_IN"
     WORKED_WITH = "WORKED_WITH"  # Developer collaboration
+    REFERENCES = "REFERENCES"
 
 
 # Cypher query templates

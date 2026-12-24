@@ -106,8 +106,8 @@ AgentGraph-SE/
 │   │   ├── models/             # SQLAlchemy ORM models
 │   │   ├── schemas/            # Pydantic request/response schemas
 │   │   ├── agents/             # Multi-agent system (planned)
-│   │   ├── graph/              # Knowledge graph operations (planned)
-│   │   └── ingestion/          # GitHub/Jira ingestion (planned)
+│   │   ├── graph/              # Knowledge graph build, progress, and retrieval
+│   │   └── ingestion/          # GitHub and Jira ingestion
 │   └── tests/
 ├── frontend/
 │   └── src/
@@ -136,14 +136,22 @@ Switch providers by setting `LLM_PROVIDER` in `.env`:
 | `ollama` | Local Ollama |
 | `bedrock` | AWS Bedrock |
 
+## GitHub Issues, Jira, and Graph Builds
+
+- GitHub sync stores repository commits, pull requests, and issues.
+- Connect Jira Cloud in workspace Settings with the site URL, account email, and an Atlassian API token.
+- Link a Jira project key from the Projects page, then sync its issues.
+- Graph builds run as background jobs. The Projects page shows progress and failures and restores the latest job status after a refresh.
+- Commit and pull-request messages that reference a synced issue key create `REFERENCES` relationships in the graph.
+
 ---
 
 ## Roadmap
 
 - [x] Project scaffold — all services running
-- [ ] GitHub ingestion pipeline
-- [ ] Jira ingestion pipeline
-- [ ] Knowledge Graph construction
+- [x] GitHub ingestion pipeline (commits, pull requests, and issues)
+- [x] Jira Cloud issue ingestion
+- [x] Knowledge Graph construction (including issue references and build progress)
 - [ ] Vector embedding pipeline
 - [ ] Repository Agent
 - [ ] Sprint/Project Agent

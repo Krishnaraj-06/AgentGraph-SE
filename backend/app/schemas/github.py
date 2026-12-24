@@ -34,11 +34,13 @@ class SyncStatusResponse(BaseModel):
     synced_at: datetime | None
     commit_count: int
     pr_count: int
+    issue_count: int
 
 
 class SyncTriggerResponse(BaseModel):
     project_id: uuid.UUID
     commits_ingested: int
     prs_ingested: int
+    issues_ingested: int
     skipped_commits: int
     synced_at: datetime

@@ -69,6 +69,7 @@ async def test_ingest_skips_duplicate_shas_in_github_response(monkeypatch):
         get_commits=AsyncMock(return_value=raw_commits),
         get_commit_detail=AsyncMock(return_value={"stats": {}, "files": []}),
         get_pull_requests=AsyncMock(return_value=[]),
+        get_issues=AsyncMock(return_value=[]),
         close=AsyncMock(),
     )
     monkeypatch.setattr(
@@ -94,4 +95,54 @@ async def test_ingest_skips_duplicate_shas_in_github_response(monkeypatch):
     assert summary["skipped_commits"] == 1
     assert [call.args[0].sha for call in db.add.call_args_list] == [sha_one, sha_two]
     assert client.get_commit_detail.await_count == 2
+    client.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ingest_persists_github_issues_without_pull_requests(monkeypatch):
+    github_issue = {
+        "number": 17,
+        "title": "Fix graph loading",
+        "body": "Large repositories fail",
+        "state": "open",
+        "html_url": "https://github.com/owner/repo/issues/17",
+        "assignee": {"login": "dev"},
+        "user": {"login": "reporter"},
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    client = SimpleNamespace(
+        get_commits=AsyncMock(return_value=[]),
+        get_pull_requests=AsyncMock(return_value=[]),
+        get_issues=AsyncMock(return_value=[github_issue]),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "app.ingestion.github_ingestion.GitHubClient",
+        Mock(return_value=client),
+    )
+    db = SimpleNamespace(
+        execute=AsyncMock(
+            side_effect=[
+                SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [])),
+                None,
+            ]
+        ),
+        flush=AsyncMock(),
+        add=Mock(),
+    )
+    project = Project(
+        id=uuid.uuid4(),
+        workspace_id=uuid.uuid4(),
+        name="Test project",
+        github_repo_full_name="owner/repo",
+    )
+
+    summary = await GitHubIngestionService(db).ingest(project, "test-token")
+
+    issue = db.add.call_args.args[0]
+    assert summary["issues"] == 1
+    assert issue.source == "github"
+    assert issue.issue_key == "#17"
+    assert issue.summary == "Fix graph loading"
     client.close.assert_awaited_once()

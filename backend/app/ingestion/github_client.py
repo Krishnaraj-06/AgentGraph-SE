@@ -81,7 +81,7 @@ class GitHubClient:
         r.raise_for_status()
         return r.json()
 
-    async def _get_paginated(self, path: str, params: dict | None = None, max_pages: int = 10) -> list:
+    async def _get_paginated(self, path: str, params: dict | None = None, max_pages: int = 50) -> list:
         results = []
         p = {**(params or {}), "per_page": 100, "page": 1}
         for _ in range(max_pages):
@@ -92,7 +92,7 @@ class GitHubClient:
             if len(data) < 100:
                 break
             p["page"] += 1
-            await asyncio.sleep(0.1)  # be polite to GitHub API
+            await asyncio.sleep(0.08)  # be polite to GitHub API
         return results
 
     async def get_authenticated_user(self) -> dict:
@@ -104,6 +104,29 @@ class GitHubClient:
 
     async def get_repo(self, full_name: str) -> dict:
         return await self._get(f"/repos/{full_name}")
+
+    async def get_repo_languages(self, full_name: str) -> dict[str, int]:
+        try:
+            data = await self._get(f"/repos/{full_name}/languages")
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    async def get_repo_readme(self, full_name: str, max_chars: int = 2400) -> str | None:
+        try:
+            import base64
+            data = await self._get(f"/repos/{full_name}/readme")
+            if isinstance(data, dict) and data.get("content"):
+                raw = base64.b64decode(data["content"]).decode("utf-8", errors="ignore")
+                cleaned = " ".join(
+                    line.strip()
+                    for line in raw.splitlines()
+                    if line.strip() and not line.strip().startswith("![")
+                )
+                return cleaned[:max_chars] if cleaned else None
+        except Exception:
+            return None
+        return None
 
     async def get_commits(self, full_name: str, branch: str = "HEAD", since: datetime | None = None) -> list[dict]:
         params: dict = {"sha": branch, "per_page": 100}

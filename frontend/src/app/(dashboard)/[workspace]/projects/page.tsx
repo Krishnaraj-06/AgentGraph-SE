@@ -339,6 +339,19 @@ export default function ProjectsPage({ params }: Props) {
     };
   }, [enrichedProjects]);
 
+  const duplicateRepoGroups = useMemo(() => {
+    const groups: Record<string, string[]> = {};
+    for (const item of enrichedProjects) {
+      const repo = formatRepoLabel(item.project.github_repo_full_name)?.toLowerCase();
+      if (!repo) continue;
+      if (!groups[repo]) groups[repo] = [];
+      groups[repo].push(item.project.name);
+    }
+    return Object.entries(groups)
+      .filter(([, names]) => names.length > 1)
+      .map(([repo, names]) => ({ repo, names }));
+  }, [enrichedProjects]);
+
   const filteredProjects = useMemo(() => {
     const q = search.trim().toLowerCase();
     return enrichedProjects.filter((item) => {
@@ -355,19 +368,45 @@ export default function ProjectsPage({ params }: Props) {
   }, [enrichedProjects, filterMode, search]);
 
   return (
-    <div className="space-y-6 animate-fade-in">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+    <div className="space-y-4 animate-fade-in">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-bold tracking-tight text-foreground">Projects</h2>
-          <p className="text-sm text-muted-foreground mt-1">
-            Organize repositories, remove duplicates, sync telemetry, and build knowledge graphs.
+          <p className="text-xs text-muted-foreground">
+            Organize repositories, remove duplicates, sync commits/README, and build Neo4j knowledge graphs.
           </p>
         </div>
-        <Button onClick={() => setShowCreate(true)} size="sm" className="gap-2 self-start sm:self-auto">
-          <Plus className="h-4 w-4" />
+        <Button onClick={() => setShowCreate(true)} size="sm" className="gap-2 self-start sm:self-auto h-8 text-xs">
+          <Plus className="h-3.5 w-3.5" />
           New Project
         </Button>
       </div>
+
+      {projects.length > 0 && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="rounded-xl border border-border bg-card p-3" style={{ borderLeftWidth: "3px", borderLeftColor: "var(--theme-cobalt)" }}>
+            <span className="text-[11px] font-medium text-muted-foreground">Repositories</span>
+            <div className="text-xl font-bold tabular-nums text-foreground mt-0.5">{counts.all}</div>
+          </div>
+          <div className="rounded-xl border border-border bg-card p-3" style={{ borderLeftWidth: "3px", borderLeftColor: "var(--theme-indigo)" }}>
+            <span className="text-[11px] font-medium text-muted-foreground">Synced</span>
+            <div className="text-xl font-bold tabular-nums text-foreground mt-0.5">{counts.synced}</div>
+          </div>
+          <div className="rounded-xl border border-border bg-card p-3" style={{ borderLeftWidth: "3px", borderLeftColor: "var(--theme-forest)" }}>
+            <span className="text-[11px] font-medium text-muted-foreground">Graphs Ready</span>
+            <div className="text-xl font-bold tabular-nums text-foreground mt-0.5">{counts.graphReady}</div>
+          </div>
+          <div className="rounded-xl border border-border bg-card p-3" style={{ borderLeftWidth: "3px", borderLeftColor: duplicateRepoGroups.length > 0 ? "var(--theme-amber)" : "var(--theme-slate)" }}>
+            <span className="text-[11px] font-medium text-muted-foreground">Duplicate Links</span>
+            <div className="text-xl font-bold tabular-nums text-foreground mt-0.5">{duplicateRepoGroups.length}</div>
+          </div>
+        </div>
+      )}
+
+      {duplicateRepoGroups.length > 0 && (
+        <Alert variant="warning" title="Duplicate repository links detected">
+          {duplicateRepoGroups.map((g) => `${g.repo} (${g.names.join(", ")})`).join(" · ")} — click Re-sync on an existing card instead of creating a new entry, or safely remove unused duplicate cards (GitHub repos are never touched).
+        </Alert>
+      )}
 
       {error && !showCreate && <Alert variant="error">{error}</Alert>}
 
@@ -736,6 +775,11 @@ function ProjectCard({
       </CardHeader>
 
       <CardContent className="space-y-3 pt-0">
+        {project.description && (
+          <p className="text-[11.5px] text-muted-foreground line-clamp-2 leading-relaxed">
+            {project.description.split(" | README:")[0]}
+          </p>
+        )}
         <div className="grid grid-cols-3 gap-2 rounded-xl border border-border/70 bg-secondary/35 p-2.5 text-center">
           <div>
             <div className="text-sm font-bold font-mono text-foreground">{commitCount}</div>

@@ -8,7 +8,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.logging import get_logger
 from app.ingestion.github_client import GitHubClient, GitHubRateLimitError
 from app.models.engineering import Commit, Issue, Project, PullRequest
-from app.models.workspace import Integration
 
 logger = get_logger(__name__)
 
@@ -230,13 +229,37 @@ class GitHubIngestionService:
 
         try:
             default_branch = project.default_branch
+            repo_meta: dict = {}
             if hasattr(client, "get_repo"):
                 try:
-                    repo_meta = await client.get_repo(repo_full_name)
-                    if repo_meta and repo_meta.get("default_branch"):
+                    repo_meta = await client.get_repo(repo_full_name) or {}
+                    if repo_meta.get("default_branch"):
                         default_branch = repo_meta["default_branch"]
                 except Exception:
                     logger.warning("Could not fetch repo metadata for %s", repo_full_name)
+
+            # Enrich Project.description with real GitHub description, languages, topics, and README excerpt
+            desc_parts: list[str] = []
+            if repo_meta.get("description"):
+                desc_parts.append(str(repo_meta["description"]).strip())
+            if repo_meta.get("topics") and isinstance(repo_meta["topics"], list):
+                desc_parts.append("Topics: " + ", ".join(str(t) for t in repo_meta["topics"][:10]))
+            if hasattr(client, "get_repo_languages"):
+                try:
+                    langs = await client.get_repo_languages(repo_full_name)
+                    if langs:
+                        top_langs = sorted(langs.items(), key=lambda x: -x[1])[:6]
+                        desc_parts.append("Languages: " + ", ".join(k for k, _ in top_langs))
+                except Exception:
+                    pass
+            if hasattr(client, "get_repo_readme"):
+                try:
+                    readme_text = await client.get_repo_readme(repo_full_name)
+                    if readme_text:
+                        desc_parts.append("README: " + readme_text[:1800])
+                except Exception:
+                    pass
+            enriched_description = " | ".join(p for p in desc_parts if p)[:4000] if desc_parts else None
 
             # ── Commits ────────────────────────────────────────────────────
             logger.info("Ingesting commits for %s", repo_full_name)
@@ -444,6 +467,8 @@ class GitHubIngestionService:
             project_values: dict = {"synced_at": datetime.now(UTC)}
             if default_branch:
                 project_values["default_branch"] = default_branch
+            if enriched_description:
+                project_values["description"] = enriched_description
             await self._db.execute(
                 update(Project)
                 .where(Project.id == project.id)

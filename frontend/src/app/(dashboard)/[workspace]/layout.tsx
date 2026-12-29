@@ -13,9 +13,9 @@ export default async function DashboardLayout({ children, params }: DashboardLay
   return (
     <div className="flex h-screen overflow-hidden bg-background">
       <Sidebar workspaceSlug={workspace} />
-      <div className="flex flex-1 flex-col overflow-hidden">
-        <Header title="AgentGraph-SE" />
-        <main className="flex-1 overflow-y-auto p-6">
+      <div className="flex flex-1 flex-col overflow-hidden min-w-0">
+        <Header workspaceSlug={workspace} />
+        <main className="flex-1 overflow-y-auto p-4 sm:p-5">
           <WorkspaceAccessGuard workspaceSlug={workspace}>
             {children}
           </WorkspaceAccessGuard>

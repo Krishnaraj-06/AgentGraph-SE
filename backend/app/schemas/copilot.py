@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
@@ -19,10 +19,42 @@ class CopilotEvidence(BaseModel):
         "file",
         "developer",
         "project",
+        "theme",
+        "health_check",
+        "next_step",
     ]
     id: str
     title: str
     detail: str | None = None
+
+
+class CopilotKeyFact(BaseModel):
+    label: str
+    value: str
+    tone: Literal["default", "positive", "warning", "danger", "info"] = "default"
+
+
+class CopilotProofCard(BaseModel):
+    type: Literal[
+        "commit",
+        "pull_request",
+        "issue",
+        "file",
+        "developer",
+        "theme",
+        "health_check",
+        "next_step",
+        "graph_node",
+        "project",
+    ]
+    id: str
+    title: str
+    subtitle: str | None = None
+    excerpt: str | None = None
+    status: str | None = None
+    url: str | None = None
+    files: list[str] = Field(default_factory=list)
+    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class CopilotChatRequest(BaseModel):
@@ -34,6 +66,12 @@ class CopilotChatRequest(BaseModel):
 
 class CopilotChatResponse(BaseModel):
     answer: str
+    verdict_badge: str | None = None
+    verdict_tone: Literal["positive", "warning", "danger", "info", "neutral"] = "neutral"
+    verdict_title: str | None = None
+    verbal_answer: str | None = None
+    key_facts: list[CopilotKeyFact] = Field(default_factory=list)
+    proofs: list[CopilotProofCard] = Field(default_factory=list)
     project_id: str | None = None
     project_name: str | None = None
     graph_available: bool = False
@@ -57,4 +95,3 @@ class CopilotProjectContext(BaseModel):
     total_issues: int = 0
     top_contributors: list[str] = Field(default_factory=list)
     sample_prompts: list[str] = Field(default_factory=list)
-

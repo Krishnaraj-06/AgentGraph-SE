@@ -77,27 +77,24 @@ export default function OverviewPage({ params }: Props) {
   );
 
   return (
-    <div className="space-y-6 animate-fade-in">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+    <div className="space-y-4 animate-fade-in">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-bold tracking-tight text-foreground">
-            Workspace Overview
-          </h2>
-          <p className="text-sm text-muted-foreground mt-1">
+          <p className="text-xs text-muted-foreground">
             {hasData
-              ? `${data?.total_projects ?? 0} projects · ${data?.synced_projects ?? 0} synced · ${data?.total_commits ?? 0} commits tracked`
+              ? `${data?.total_projects ?? 0} projects · ${data?.synced_projects ?? 0} synced · ${data?.total_commits ?? 0} commits across workspace`
               : "Connect GitHub and Jira to build your project graph and unlock AI Copilot."}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button asChild size="sm" variant="outline" className="gap-1.5 bg-card">
+          <Button asChild size="sm" variant="outline" className="gap-1.5 bg-card h-8 text-xs">
             <Link href={`/${workspace}/graph`}>
               <GitBranch className="h-3.5 w-3.5 text-[#1a48ba] dark:text-[#5482f4]" />
               <span>Knowledge Graph</span>
             </Link>
           </Button>
-          <Button asChild size="sm" className="gap-1.5">
+          <Button asChild size="sm" className="gap-1.5 h-8 text-xs">
             <Link href={`/${workspace}/copilot`}>
               <MessageSquareCode className="h-3.5 w-3.5" />
               <span>Ask AI Copilot</span>
@@ -172,98 +169,99 @@ export default function OverviewPage({ params }: Props) {
           </CardContent>
         </Card>
       ) : hasData ? (
-        <>
-          {contexts.length > 0 && (
-            <Card>
-              <CardHeader className="pb-3 flex flex-row items-center justify-between">
-                <CardTitle className="text-sm font-semibold flex items-center gap-2">
-                  <Network className="h-4 w-4 text-primary" />
-                  Projects &amp; Graph Status
-                </CardTitle>
-                <Link
-                  href={`/${workspace}/projects`}
-                  className="text-xs font-medium text-primary hover:underline inline-flex items-center gap-1"
-                >
-                  <span>Manage</span>
-                  <ArrowRight className="h-3 w-3" />
-                </Link>
-              </CardHeader>
-              <CardContent>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {contexts.map((proj) => (
-                    <div
-                      key={proj.project_id}
-                      className="rounded-xl border border-border bg-secondary/25 p-3.5 flex flex-col justify-between gap-3"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="font-semibold text-sm text-foreground truncate">
-                              {proj.project_name}
-                            </span>
-                            {proj.jira_project_key && (
-                              <Badge variant="warning" className="font-mono text-[10px]">
-                                {proj.jira_project_key}
-                              </Badge>
-                            )}
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.45fr)_370px] items-start">
+          {/* Left Main Stage: Repositories + Recent Commits */}
+          <div className="space-y-4">
+            {contexts.length > 0 && (
+              <Card>
+                <CardHeader className="pb-3 flex flex-row items-center justify-between">
+                  <CardTitle className="text-sm font-semibold flex items-center gap-2">
+                    <Network className="h-4 w-4 text-primary" />
+                    Projects &amp; Graph Readiness
+                  </CardTitle>
+                  <Link
+                    href={`/${workspace}/projects`}
+                    className="text-xs font-medium text-primary hover:underline inline-flex items-center gap-1"
+                  >
+                    <span>Manage</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </Link>
+                </CardHeader>
+                <CardContent>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {contexts.map((proj) => (
+                      <div
+                        key={proj.project_id}
+                        className="rounded-xl border border-border bg-secondary/25 p-3.5 flex flex-col justify-between gap-3 hover:border-foreground/20 transition-colors"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="font-semibold text-sm text-foreground truncate">
+                                {proj.project_name}
+                              </span>
+                              {proj.jira_project_key && (
+                                <Badge variant="warning" className="font-mono text-[10px]">
+                                  {proj.jira_project_key}
+                                </Badge>
+                              )}
+                            </div>
+                            <p className="text-xs text-muted-foreground font-mono truncate mt-0.5">
+                              {proj.github_repo ?? "No GitHub repo linked"}
+                            </p>
                           </div>
-                          <p className="text-xs text-muted-foreground font-mono truncate mt-0.5">
-                            {proj.github_repo ?? "No GitHub repo linked"}
-                          </p>
+
+                          {proj.graph_available ? (
+                            <Link
+                              href={`/${workspace}/graph?project=${proj.project_id}`}
+                              onClick={() => setSelectedProjectId(proj.project_id)}
+                              className="inline-flex items-center gap-1 rounded-full bg-[#166534]/12 text-[#166534] dark:bg-[#2ea86f]/15 dark:text-[#6ee7b7] px-2.5 py-0.5 text-[11px] font-medium shrink-0 hover:opacity-85 transition-opacity"
+                            >
+                              <CheckCircle2 className="h-3 w-3" />
+                              <span>{proj.graph_nodes_count} nodes</span>
+                            </Link>
+                          ) : (
+                            <Link
+                              href={`/${workspace}/projects`}
+                              className="inline-flex items-center gap-1 rounded-full bg-[#b4690e]/12 text-[#b4690e] dark:bg-[#e09a3e]/15 dark:text-[#fcd34d] px-2.5 py-0.5 text-[11px] font-medium shrink-0 hover:opacity-85 transition-opacity"
+                            >
+                              <span>{proj.total_commits > 0 ? "Build graph" : "Sync needed"}</span>
+                            </Link>
+                          )}
                         </div>
 
-                        {proj.graph_available ? (
-                          <Link
-                            href={`/${workspace}/graph?project=${proj.project_id}`}
-                            onClick={() => setSelectedProjectId(proj.project_id)}
-                            className="inline-flex items-center gap-1 rounded-full bg-[#166534]/12 text-[#166534] dark:bg-[#2ea86f]/15 dark:text-[#6ee7b7] px-2.5 py-0.5 text-[11px] font-medium shrink-0 hover:opacity-85 transition-opacity"
-                          >
-                            <CheckCircle2 className="h-3 w-3" />
-                            <span>{proj.graph_nodes_count} nodes</span>
-                          </Link>
-                        ) : (
-                          <Link
-                            href={`/${workspace}/projects`}
-                            className="inline-flex items-center gap-1 rounded-full bg-[#b4690e]/12 text-[#b4690e] dark:bg-[#e09a3e]/15 dark:text-[#fcd34d] px-2.5 py-0.5 text-[11px] font-medium shrink-0 hover:opacity-85 transition-opacity"
-                          >
-                            <span>{proj.total_commits > 0 ? "Build graph" : "Sync needed"}</span>
-                          </Link>
-                        )}
-                      </div>
+                        <div className="flex items-center justify-between pt-2 border-t border-border/60 text-xs">
+                          <div className="flex items-center gap-3 text-muted-foreground font-mono text-[11px]">
+                            <span>{proj.total_commits} commits</span>
+                            <span>{proj.total_pull_requests} PRs</span>
+                            <span>{proj.total_issues} issues</span>
+                          </div>
 
-                      <div className="flex items-center justify-between pt-2 border-t border-border/60 text-xs">
-                        <div className="flex items-center gap-3 text-muted-foreground font-mono text-[11px]">
-                          <span>{proj.total_commits} commits</span>
-                          <span>{proj.total_pull_requests} PRs</span>
-                          <span>{proj.total_issues} issues</span>
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          <Link
-                            href={`/${workspace}/graph?project=${proj.project_id}`}
-                            onClick={() => setSelectedProjectId(proj.project_id)}
-                            className="text-[11px] font-medium text-primary hover:underline"
-                          >
-                            Graph
-                          </Link>
-                          <span className="text-border">·</span>
-                          <Link
-                            href={`/${workspace}/copilot?project=${proj.project_id}`}
-                            onClick={() => setSelectedProjectId(proj.project_id)}
-                            className="text-[11px] font-medium text-[#166534] dark:text-[#6ee7b7] hover:underline"
-                          >
-                            Copilot
-                          </Link>
+                          <div className="flex items-center gap-2">
+                            <Link
+                              href={`/${workspace}/graph?project=${proj.project_id}`}
+                              onClick={() => setSelectedProjectId(proj.project_id)}
+                              className="text-[11px] font-medium text-primary hover:underline"
+                            >
+                              Graph
+                            </Link>
+                            <span className="text-border">·</span>
+                            <Link
+                              href={`/${workspace}/copilot?project=${proj.project_id}`}
+                              onClick={() => setSelectedProjectId(proj.project_id)}
+                              className="text-[11px] font-medium text-[#166534] dark:text-[#6ee7b7] hover:underline"
+                            >
+                              Copilot
+                            </Link>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
-                </div>
-              </CardContent>
-            </Card>
-          )}
+                    ))}
+                  </div>
+                </CardContent>
+              </Card>
+            )}
 
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             <Card>
               <CardHeader className="pb-3">
                 <CardTitle className="text-sm font-semibold flex items-center gap-2">
@@ -310,8 +308,10 @@ export default function OverviewPage({ params }: Props) {
                 )}
               </CardContent>
             </Card>
+          </div>
 
-            <div className="space-y-4">
+          {/* Right Rail: Contributors + PR Breakdown */}
+          <div className="space-y-4">
               <Card>
                 <CardHeader className="pb-3">
                   <CardTitle className="text-sm font-semibold flex items-center gap-2">
@@ -397,9 +397,8 @@ export default function OverviewPage({ params }: Props) {
                   )}
                 </CardContent>
               </Card>
-            </div>
           </div>
-        </>
+        </div>
       ) : null}
     </div>
   );

@@ -1,19 +1,27 @@
 """
-Graph Agent — Inspects the Neo4j Engineering Knowledge Graph and graph topology.
+Graph Agent — Inspects the Neo4j Engineering Knowledge Graph and project-scoped topology.
 """
 
 import json
+import re
 import uuid
 from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from app.db.neo4j import run_query
-from app.models.engineering import GraphBuildJob, Project, Commit, Issue
+from app.models.engineering import GraphBuildJob
 from app.schemas.copilot import CopilotEvidence
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+_GRAPH_SEARCH_STOPWORDS = {
+    "what", "where", "which", "when", "does", "with", "from", "that", "this",
+    "this", "show", "about", "graph", "node", "nodes", "relationship",
+    "relationships", "topology", "neo4j", "project", "commits", "commit",
+    "issues", "issue", "files", "file", "developer", "developers", "connected",
+}
 
 
 class GraphAgent:
@@ -97,14 +105,16 @@ class GraphAgent:
                 if rt:
                     relationships_by_type[rt] = r.get("count", 0)
 
-            # 3. Issue references (Commit/PR -> Issue)
+            # 3. Issue references (Commit -> Issue, strictly scoped to project)
             ref_rows = await run_query(
                 """
                 MATCH (c:Commit)-[r:REFERENCES]->(i:Issue)
-                WHERE c.project_id = $project_id OR i.project_id = $project_id
-                RETURN c.sha AS sha, c.message AS commit_message, c.author_name AS author,
+                WHERE c.project_id = $project_id AND i.project_id = $project_id
+                OPTIONAL MATCH (d:Developer)-[:AUTHORED]->(c)
+                RETURN c.sha AS sha, c.message AS commit_message,
+                       coalesce(d.name, c.author_name, '') AS author,
                        i.issue_key AS issue_key, i.summary AS issue_summary, i.status AS issue_status
-                LIMIT 10
+                LIMIT 15
                 """,
                 {"project_id": project_id_str},
             )
@@ -136,16 +146,16 @@ class GraphAgent:
                 for r in file_rows
             ]
 
-            # 5. Developer collaboration network (WORKED_WITH)
+            # 5. Developer collaboration network (WORKED_WITH) strictly scoped to this project
             collab_rows = await run_query(
                 """
-                MATCH (d1:Developer)-[r:WORKED_WITH]-(d2:Developer)
+                MATCH (p:Project {id: $project_id})<-[:BELONGS_TO]-(d1:Developer)-[r:WORKED_WITH]-(d2:Developer)-[:BELONGS_TO]->(p)
                 WHERE d1.email < d2.email
-                RETURN d1.name AS dev1, d2.name AS dev2, r.weight AS weight
-                ORDER BY r.weight DESC
-                LIMIT 8
+                RETURN d1.name AS dev1, d2.name AS dev2, coalesce(r.weight, r.count, 1) AS weight
+                ORDER BY weight DESC
+                LIMIT 10
                 """,
-                {},
+                {"project_id": project_id_str},
             )
             developer_collaboration = [
                 {"dev1": r.get("dev1"), "dev2": r.get("dev2"), "collaborations": r.get("weight", 1)}
@@ -170,6 +180,49 @@ class GraphAgent:
                 }
                 for r in pr_rows
             ]
+
+            # 7. Search term subgraph lookup in Neo4j scoped to project
+            if search_term:
+                terms = [
+                    tok
+                    for tok in re.findall(r"[a-zA-Z0-9_./-]{3,}", search_term.lower())
+                    if tok not in _GRAPH_SEARCH_STOPWORDS
+                ][:5]
+                if terms:
+                    search_rows = await run_query(
+                        """
+                        MATCH (n)-[r]-(m)
+                        WHERE (n.project_id = $project_id OR (n)-[:BELONGS_TO]->(:Project {id: $project_id}))
+                          AND (m.id = $project_id OR m.project_id = $project_id OR (m)-[:BELONGS_TO]->(:Project {id: $project_id}))
+                          AND ANY(term IN $terms WHERE
+                            toLower(coalesce(n.name, '')) CONTAINS term OR
+                            toLower(coalesce(n.path, '')) CONTAINS term OR
+                            toLower(coalesce(n.issue_key, '')) CONTAINS term OR
+                            toLower(coalesce(n.summary, '')) CONTAINS term OR
+                            toLower(coalesce(n.title, '')) CONTAINS term OR
+                            toLower(coalesce(n.sha, '')) STARTS WITH term OR
+                            toLower(coalesce(n.message, '')) CONTAINS term
+                          )
+                        RETURN head(labels(n)) AS src_type,
+                               coalesce(n.name, n.path, n.issue_key, n.title, left(n.sha, 7), '') AS src_label,
+                               type(r) AS rel_type,
+                               head(labels(m)) AS dst_type,
+                               coalesce(m.name, m.path, m.issue_key, m.title, left(m.sha, 7), '') AS dst_label
+                        LIMIT 15
+                        """,
+                        {"project_id": project_id_str, "terms": terms},
+                    )
+                    matched_subgraph = [
+                        {
+                            "source_type": row.get("src_type"),
+                            "source": row.get("src_label"),
+                            "relationship": row.get("rel_type"),
+                            "target_type": row.get("dst_type"),
+                            "target": row.get("dst_label"),
+                        }
+                        for row in search_rows
+                        if row.get("src_label") and row.get("dst_label")
+                    ]
 
             neo4j_available = True
         except Exception as exc:

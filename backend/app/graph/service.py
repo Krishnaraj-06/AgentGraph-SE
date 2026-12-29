@@ -9,9 +9,9 @@ from typing import Any, Awaitable, Callable
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.db.neo4j import get_neo4j_driver, run_query
+from app.db.neo4j import run_query
 from app.models.engineering import Project, Commit, PullRequest, Issue
-from app.graph.schema import CYPHER_TEMPLATES, NodeLabel, RelationType
+from app.graph.schema import CYPHER_TEMPLATES
 from app.core.logging import get_logger
 from app.db.neo4j import run_query
 from app.graph.schema import CYPHER_TEMPLATES
@@ -131,7 +131,8 @@ class GraphConstructionService:
             "relationships": 0,
         }
         
-        # 1. Create project node
+        # 1. Ensure schema indexes & create project node
+        await self._ensure_schema_indexes()
         await self._create_project_node(project)
         stats["projects"] = 1
         if progress_callback:
@@ -210,6 +211,7 @@ class GraphConstructionService:
                     {
                         "sha": commit.sha,
                         "message": commit.message[:500],
+                        "author_name": commit.author_name,
                         "committed_at": commit.committed_at.isoformat(),
                         "additions": commit.additions,
                         "deletions": commit.deletions,
@@ -277,6 +279,7 @@ class GraphConstructionService:
                 UNWIND $rows AS row
                 MERGE (c:Commit {sha: row.sha})
                 SET c.message = row.message,
+                    c.author_name = row.author_name,
                     c.committed_at = datetime(row.committed_at),
                     c.additions = row.additions,
                     c.deletions = row.deletions,
@@ -290,7 +293,10 @@ class GraphConstructionService:
                 UNWIND $rows AS row
                 MERGE (d:Developer {email: row.email})
                 SET d.name = row.name, d.updated_at = datetime()
-                """,
+                WITH d, row
+                MATCH (p:Project {id: $project_id})
+                MERGE (d)-[:BELONGS_TO]->(p)
+                """.replace("$project_id", f"'{project_id_str}'"),
                 list(developer_nodes.values()),
             )
             await self._run_batched(
@@ -454,9 +460,40 @@ class GraphConstructionService:
                 UNWIND $rows AS row
                 MERGE (d:Developer {email: row.email})
                 SET d.name = row.name, d.updated_at = datetime()
-                """,
+                WITH d, row
+                MATCH (p:Project {id: $project_id})
+                MERGE (d)-[:BELONGS_TO]->(p)
+                """.replace("$project_id", f"'{project_id_str}'"),
                 list(pr_developers.values()),
             )
+            pr_commit_edges = []
+            for pr in pr_batch:
+                raw_shas = getattr(pr, "commit_shas", None)
+                if raw_shas:
+                    try:
+                        parsed_shas = json.loads(raw_shas)
+                        if isinstance(parsed_shas, list):
+                            for sha in parsed_shas:
+                                if sha:
+                                    pr_commit_edges.append(
+                                        {
+                                            "number": pr.number,
+                                            "project_id": project_id_str,
+                                            "sha": str(sha),
+                                        }
+                                    )
+                    except Exception:
+                        pass
+            if pr_commit_edges:
+                await self._run_batched(
+                    """
+                    UNWIND $rows AS row
+                    MATCH (pr:PullRequest {number: row.number, project_id: row.project_id})
+                    MATCH (c:Commit {sha: row.sha})
+                    MERGE (pr)-[:INCLUDES_COMMIT]->(c)
+                    """,
+                    pr_commit_edges,
+                )
             await self._run_batched(
                 """
                 UNWIND $rows AS row
@@ -517,10 +554,11 @@ class GraphConstructionService:
         if progress_callback and not prs:
             await progress_callback(89, "pull_requests", "No pull requests to process")
 
-        # 4. Create collaboration edges between developers who worked on same files.
+        # 4. Create collaboration & co-change coupling edges for multi-hop graph analysis
         if progress_callback:
-            await progress_callback(90, "collaboration", "Building collaboration links")
+            await progress_callback(90, "collaboration", "Building collaboration & file coupling links")
         await self._create_collaboration_edges(str(project.id))
+        await self._create_cochange_edges(str(project.id))
         stats["relationships"] += 1  # approximate — actual count varies
         if progress_callback:
             await progress_callback(98, "finalizing", "Finalizing graph")
@@ -668,6 +706,39 @@ class GraphConstructionService:
             },
         )
     
+    async def _ensure_schema_indexes(self) -> None:
+        """Create idempotent Neo4j indexes so large repositories scale smoothly."""
+        index_queries = [
+            "CREATE INDEX commit_project_idx IF NOT EXISTS FOR (c:Commit) ON (c.project_id)",
+            "CREATE INDEX commit_sha_idx IF NOT EXISTS FOR (c:Commit) ON (c.sha)",
+            "CREATE INDEX file_project_path_idx IF NOT EXISTS FOR (f:File) ON (f.project_id, f.path)",
+            "CREATE INDEX pr_project_num_idx IF NOT EXISTS FOR (pr:PullRequest) ON (pr.project_id, pr.number)",
+            "CREATE INDEX issue_project_key_idx IF NOT EXISTS FOR (i:Issue) ON (i.project_id, i.issue_key)",
+            "CREATE INDEX dev_email_idx IF NOT EXISTS FOR (d:Developer) ON (d.email)",
+        ]
+        for q in index_queries:
+            try:
+                await run_query(q)
+            except Exception:
+                pass
+
+    async def _create_cochange_edges(self, project_id: str) -> None:
+        """Link files frequently modified together in the same commit."""
+        try:
+            await run_query(
+                """
+                MATCH (f1:File)<-[:MODIFIED]-(c:Commit)-[:MODIFIED]->(f2:File)
+                WHERE f1.project_id = $project_id AND f2.project_id = $project_id AND f1.path < f2.path
+                WITH f1, f2, count(DISTINCT c) AS shared_commits
+                WHERE shared_commits >= 2
+                MERGE (f1)-[r:CO_CHANGED]-(f2)
+                SET r.weight = shared_commits, r.updated_at = datetime()
+                """,
+                {"project_id": project_id},
+            )
+        except Exception:
+            pass
+
     async def _create_collaboration_edges(self, project_id: str):
         """
         Aggregate developer collaboration inside Neo4j instead of materializing
@@ -681,7 +752,7 @@ class GraphConstructionService:
             WITH d1, d2, count(DISTINCT f) AS shared_files
             MERGE (d1)-[w:WORKED_WITH]-(d2)
             ON CREATE SET w.first_interaction = datetime()
-            SET w.count = shared_files, w.last_interaction = datetime()
+            SET w.count = shared_files, w.weight = shared_files, w.last_interaction = datetime()
             """,
             {"project_id": project_id},
         )

@@ -14,10 +14,41 @@ export interface CopilotEvidence {
     | "graph_relationship"
     | "file"
     | "developer"
-    | "project";
+    | "project"
+    | "theme"
+    | "health_check"
+    | "next_step";
   id: string;
   title: string;
   detail?: string | null;
+}
+
+export interface CopilotKeyFact {
+  label: string;
+  value: string;
+  tone: "default" | "positive" | "warning" | "danger" | "info";
+}
+
+export interface CopilotProofCard {
+  type:
+    | "commit"
+    | "pull_request"
+    | "issue"
+    | "file"
+    | "developer"
+    | "theme"
+    | "health_check"
+    | "next_step"
+    | "graph_node"
+    | "project";
+  id: string;
+  title: string;
+  subtitle?: string | null;
+  excerpt?: string | null;
+  status?: string | null;
+  url?: string | null;
+  files: string[];
+  meta: Record<string, unknown>;
 }
 
 export interface CopilotChatRequest {
@@ -29,6 +60,12 @@ export interface CopilotChatRequest {
 
 export interface CopilotChatResponse {
   answer: string;
+  verdict_badge?: string | null;
+  verdict_tone: "positive" | "warning" | "danger" | "info" | "neutral";
+  verdict_title?: string | null;
+  verbal_answer?: string | null;
+  key_facts: CopilotKeyFact[];
+  proofs: CopilotProofCard[];
   project_id?: string | null;
   project_name?: string | null;
   graph_available: boolean;

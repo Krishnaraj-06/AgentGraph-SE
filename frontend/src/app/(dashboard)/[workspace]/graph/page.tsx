@@ -82,7 +82,7 @@ import { cn, formatRelativeTime } from "@/lib/utils";
 
 interface Props {
   params: Promise<{ workspace: string }>;
-  searchParams: Promise<{ project?: string }>;
+  searchParams: Promise<{ project?: string; tab?: string }>;
 }
 
 type InsightTab = "overview" | "timeline" | "people" | "health" | "next" | "graph";
@@ -103,12 +103,21 @@ const INSIGHT_TABS: {
 
 export default function GraphPage({ params, searchParams }: Props) {
   const { workspace } = use(params);
-  const { project: requestedProjectId } = use(searchParams);
+  const { project: requestedProjectId, tab: requestedTab } = use(searchParams);
   const queryClient = useQueryClient();
   const storeProjectId = useAuthStore((s) => s.selectedProjectId);
   const setStoreProjectId = useAuthStore((s) => s.setSelectedProjectId);
-  const [manualProjectId, setManualProjectId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<InsightTab>("overview");
+  const [activeTab, setActiveTab] = useState<InsightTab>(() =>
+    INSIGHT_TABS.some((t) => t.id === requestedTab)
+      ? (requestedTab as InsightTab)
+      : "overview"
+  );
+
+  useEffect(() => {
+    if (requestedTab && INSIGHT_TABS.some((t) => t.id === requestedTab)) {
+      setActiveTab(requestedTab as InsightTab);
+    }
+  }, [requestedTab]);
 
   const {
     data: projects = [],
@@ -120,22 +129,17 @@ export default function GraphPage({ params, searchParams }: Props) {
   });
 
   const selectedProjectId = useMemo(() => {
-    if (manualProjectId && projects.some((p) => p.id === manualProjectId)) {
-      return manualProjectId;
+    if (storeProjectId && projects.some((p) => p.id === storeProjectId)) {
+      return storeProjectId;
     }
     if (requestedProjectId) {
       if (projects.length === 0 || projects.some((p) => p.id === requestedProjectId)) {
         return requestedProjectId;
       }
     }
-    if (storeProjectId) {
-      if (projects.length === 0 || projects.some((p) => p.id === storeProjectId)) {
-        return storeProjectId;
-      }
-    }
     const syncedProject = projects.find((p) => p.synced_at !== null);
     return syncedProject?.id ?? projects[0]?.id ?? "";
-  }, [manualProjectId, requestedProjectId, storeProjectId, projects]);
+  }, [requestedProjectId, storeProjectId, projects]);
 
   useEffect(() => {
     if (selectedProjectId && selectedProjectId !== storeProjectId) {
@@ -303,16 +307,11 @@ export default function GraphPage({ params, searchParams }: Props) {
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div className="space-y-1">
-          <h2 className="text-2xl font-semibold tracking-tight text-foreground">
-            Project Intelligence
-          </h2>
-          <p className="text-sm text-muted-foreground max-w-2xl">
-            See what&apos;s happening now, how the codebase evolved, who knows each area, and where everything connects.
-          </p>
-        </div>
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="text-xs text-muted-foreground max-w-2xl">
+          Track recent progress, contributor ownership, repository health, suggested next steps, and interactive connections.
+        </p>
 
         <div className="flex items-center gap-2">
           <label htmlFor="graph-project" className="text-xs font-medium text-muted-foreground">
@@ -323,11 +322,10 @@ export default function GraphPage({ params, searchParams }: Props) {
             value={selectedProjectId}
             onChange={(event) => {
               const val = event.target.value;
-              setManualProjectId(val);
-              setStoreProjectId(val);
+              setStoreProjectId(val || null);
             }}
             disabled={projectsLoading || projects.length === 0}
-            className="h-9 min-w-44 sm:min-w-52 rounded-xl border border-border/80 bg-card px-3 text-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="h-8 min-w-44 sm:min-w-52 rounded-xl border border-border/80 bg-card px-2.5 text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {projects.length === 0 && <option value="">No projects</option>}
             {projects.map((project) => (
@@ -343,10 +341,18 @@ export default function GraphPage({ params, searchParams }: Props) {
             title="Refresh project data"
             disabled={!selectedProjectId || isRefreshing}
             onClick={handleRefresh}
-            className="rounded-xl"
+            className="h-8 w-8 rounded-xl"
           >
-            <RefreshCw className={`h-4 w-4 ${isRefreshing ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
           </Button>
+          {selectedProjectId && (
+            <Button asChild size="sm" variant="outline" className="h-8 gap-1.5 rounded-xl text-xs">
+              <Link href={`/${workspace}/copilot?project=${selectedProjectId}`}>
+                <MessageSquareCode className="h-3.5 w-3.5 text-primary" />
+                <span>Ask Copilot</span>
+              </Link>
+            </Button>
+          )}
         </div>
       </div>
 

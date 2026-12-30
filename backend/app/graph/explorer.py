@@ -62,6 +62,16 @@ def build_project_graph_explorer(
     cached_theme_labels: dict[str, dict[str, str]] | None = None,
     pr_reviewers: dict[int, list[dict[str, str]]] | None = None,
     now: datetime | None = None,
+    compact_if_large: bool = False,
+    focus_id: str | None = None,
+    search_query: str | None = None,
+    max_commits_overview: int = 350,
+    max_prs_overview: int = 180,
+    max_issues_overview: int = 200,
+    max_files_overview: int = 250,
+    max_themes_overview: int = 120,
+    identities: dict[str, Any] | None = None,
+    timeline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Assemble the clean explorer graph for View 6 with 6 entity types:
@@ -88,20 +98,23 @@ def build_project_graph_explorer(
                 dedup[c.sha] = c
     unique_commits = list(dedup.values())
 
-    identities = resolve_contributor_identities(
-        unique_commits, prs, matches=identity_matches, now=ref_now
-    )
-    timeline = build_project_timeline(
-        project_id=project_id,
-        project_name=project_name,
-        github_repo=github_repo,
-        commits=unique_commits,
-        prs=prs,
-        issues=issues,
-        identity_matches=identity_matches,
-        cached_theme_labels=cached_theme_labels,
-        now=ref_now,
-    )
+    if identities is None:
+        identities = resolve_contributor_identities(
+            unique_commits, prs, matches=identity_matches, now=ref_now
+        )
+    if timeline is None:
+        timeline = build_project_timeline(
+            project_id=project_id,
+            project_name=project_name,
+            github_repo=github_repo,
+            commits=unique_commits,
+            prs=prs,
+            issues=issues,
+            identity_matches=identity_matches,
+            cached_theme_labels=cached_theme_labels,
+            now=ref_now,
+            identities=identities,
+        )
 
     nodes_by_id: dict[str, dict[str, Any]] = {}
     edges_seen: set[tuple[str, str, str]] = set()
@@ -386,12 +399,21 @@ def build_project_graph_explorer(
         if iss.issue_key.startswith("#") and iss.issue_key[1:].isdigit():
             issues_by_number[int(iss.issue_key[1:])] = iss
 
+        sprint_name = getattr(iss, "sprint_name", None)
+        epic_key = getattr(iss, "epic_key", None)
+        story_points = getattr(iss, "story_points", None)
+        sub_parts = [str(iss.status or "Unknown"), str(iss.source or "github")]
+        if sprint_name:
+            sub_parts.append(str(sprint_name))
+        if epic_key:
+            sub_parts.append(f"Epic {epic_key}")
+
         add_node(
             {
                 "id": issue_node_id,
                 "type": "issue",
                 "label": f"{iss.issue_key}: {iss.summary}",
-                "subtitle": f"{iss.status} · {iss.source}",
+                "subtitle": " · ".join(sub_parts),
                 "url": getattr(iss, "url", None),
                 "date": iss_date,
                 "meta": {
@@ -399,29 +421,67 @@ def build_project_graph_explorer(
                     "status": iss.status,
                     "is_closed": bool(iss.is_closed),
                     "source": iss.source,
+                    "sprint_name": sprint_name,
+                    "epic_key": epic_key,
+                    "story_points": story_points,
+                    "assignee": getattr(iss, "assignee", None),
+                    "reporter": getattr(iss, "reporter", None),
                 },
             }
         )
 
-        assignee_pid = match_handle(getattr(iss, "assignee", None))
-        if assignee_pid and f"person:{assignee_pid}" in nodes_by_id:
-            add_edge(f"person:{assignee_pid}", issue_node_id, "assigned", "assigned", iss_date)
+        def _ensure_issue_person_node(person_name: str | None) -> str | None:
+            raw = (person_name or "").strip()
+            if not raw:
+                return None
+            pid = match_handle(raw)
+            if pid and f"person:{pid}" in nodes_by_id:
+                return f"person:{pid}"
+            slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-") or "user"
+            fallback_node_id = f"person:tracker:{slug}"
+            if fallback_node_id not in nodes_by_id:
+                add_node(
+                    {
+                        "id": fallback_node_id,
+                        "type": "person",
+                        "label": raw,
+                        "subtitle": f"{iss.source} participant",
+                        "url": None,
+                        "date": iss_date,
+                        "date_start": iss_date,
+                        "date_end": iss_date,
+                        "meta": {
+                            "contributor_id": f"tracker:{slug}",
+                            "github_login": None,
+                            "aliases": [],
+                            "merged": False,
+                            "active_last_30d": False,
+                            "last_active_at": iss_date,
+                        },
+                    }
+                )
+            return fallback_node_id
 
-        reporter_pid = match_handle(getattr(iss, "reporter", None))
-        if reporter_pid and f"person:{reporter_pid}" in nodes_by_id:
-            add_edge(f"person:{reporter_pid}", issue_node_id, "reported", "reported", iss_date)
+        assignee_node = _ensure_issue_person_node(getattr(iss, "assignee", None))
+        if assignee_node:
+            add_edge(assignee_node, issue_node_id, "assigned", "assigned", iss_date)
 
-    # Match Commit -> Issue references cleanly from commit messages
+        reporter_node = _ensure_issue_person_node(getattr(iss, "reporter", None))
+        if reporter_node:
+            add_edge(reporter_node, issue_node_id, "reported", "reported", iss_date)
+
+    # Match Commit -> Issue references cleanly from commit messages and branch names
     for c in unique_commits:
         c_node_id = f"commit:{c.sha}"
         if c_node_id not in nodes_by_id:
             continue
         c_date = _ensure_utc(c.committed_at).date().isoformat()
+        c_text = f"{c.message or ''} {getattr(c, 'branch', '') or ''}"
         for num_str in GH_ISSUE_REF_RE.findall(c.message or ""):
             iss = issues_by_number.get(int(num_str))
             if iss:
                 add_edge(c_node_id, f"issue:{iss.issue_key}", "references", "references", c_date)
-        for key_str in ISSUE_KEY_REF_RE.findall(c.message or ""):
+        for key_str in ISSUE_KEY_REF_RE.findall(c_text):
             iss = issues_by_key.get(key_str.upper())
             if iss:
                 add_edge(c_node_id, f"issue:{iss.issue_key}", "references", "references", c_date)
@@ -510,8 +570,8 @@ def build_project_graph_explorer(
                     pr_themes_seen.add(theme_info[0])
                     add_edge(pr_node_id, f"theme:{theme_info[0]}", "part_of", "part of", pr_date)
 
-        # PR -> Issue references
-        pr_text = f"{pr.title or ''} {getattr(pr, 'body', '') or ''}"
+        # PR -> Issue references (title, body, and head branch e.g. feat/PAY-42)
+        pr_text = f"{pr.title or ''} {getattr(pr, 'body', '') or ''} {getattr(pr, 'head_branch', '') or ''}"
         for num_str in GH_ISSUE_REF_RE.findall(pr_text):
             if int(num_str) != pr.number:
                 iss = issues_by_number.get(int(num_str))
@@ -544,6 +604,187 @@ def build_project_graph_explorer(
     for n in all_nodes:
         counts_by_type[n["type"]] += 1
 
+    exact_counts = {
+        "person": counts_by_type["person"],
+        "theme": counts_by_type["theme"],
+        "pr": counts_by_type["pr"],
+        "commit": counts_by_type["commit"],
+        "issue": counts_by_type["issue"],
+        "file": counts_by_type["file"],
+        "edges": len(valid_edges),
+    }
+
+    output_nodes = all_nodes
+    output_edges = valid_edges
+    output_overview_theme_ids = overview_theme_ids
+    truncated = False
+    mode = "full"
+
+    if focus_id and focus_id in nodes_by_id:
+        adj: dict[str, list[str]] = defaultdict(list)
+        for e in valid_edges:
+            adj[e["source"]].append(e["target"])
+            adj[e["target"]].append(e["source"])
+
+        kept_ids: set[str] = {focus_id, *overview_theme_ids, *person_ids_ordered}
+        hop1_raw = [nid for nid in adj.get(focus_id, []) if nid in nodes_by_id]
+        # Prefer PRs, issues, themes, people, then newest commits/top files
+        _type_prio = {"theme": 0, "person": 1, "pr": 2, "issue": 3, "file": 4, "commit": 5}
+        hop1_sorted = sorted(
+            hop1_raw,
+            key=lambda nid: (
+                _type_prio.get(nodes_by_id[nid]["type"], 9),
+                nodes_by_id[nid].get("date") or "",
+            ),
+            reverse=False,
+        )
+        # Keep up to 450 direct neighbors (with commits sorted newest-first when capped)
+        hop1_non_commit = [nid for nid in hop1_sorted if nodes_by_id[nid]["type"] != "commit"]
+        hop1_commits = sorted(
+            [nid for nid in hop1_raw if nodes_by_id[nid]["type"] == "commit"],
+            key=lambda nid: nodes_by_id[nid].get("date") or "",
+            reverse=True,
+        )[:250]
+        hop1_kept = (hop1_non_commit[:300] + hop1_commits)
+        kept_ids.update(hop1_kept)
+
+        # Hop 2 (capped cleanly for interactive expansion without overloading giant graphs)
+        hop2_budget = 350
+        for nid in hop1_kept:
+            if hop2_budget <= 0:
+                break
+            nbrs = adj.get(nid, [])
+            for n2 in nbrs[:25]:
+                if n2 not in kept_ids and n2 in nodes_by_id:
+                    kept_ids.add(n2)
+                    hop2_budget -= 1
+                    if hop2_budget <= 0:
+                        break
+
+        output_nodes = [n for n in all_nodes if n["id"] in kept_ids]
+        output_edges = [e for e in valid_edges if e["source"] in kept_ids and e["target"] in kept_ids]
+        truncated = len(output_nodes) < len(all_nodes)
+        mode = "focus"
+
+    elif search_query and search_query.strip():
+        q_low = search_query.strip().lower()
+        adj = defaultdict(list)
+        for e in valid_edges:
+            adj[e["source"]].append(e["target"])
+            adj[e["target"]].append(e["source"])
+
+        matched_ids: list[str] = []
+        for n in all_nodes:
+            meta = n.get("meta") or {}
+            hay = " ".join(
+                str(v)
+                for v in (
+                    n.get("label", ""),
+                    n.get("subtitle", ""),
+                    n.get("type", ""),
+                    meta.get("sha", ""),
+                    meta.get("issue_key", ""),
+                    meta.get("number", ""),
+                    meta.get("path", ""),
+                )
+                if v
+            ).lower()
+            if q_low in hay:
+                matched_ids.append(n["id"])
+                if len(matched_ids) >= 60:
+                    break
+
+        kept_ids = set(matched_ids) | set(overview_theme_ids) | set(person_ids_ordered)
+        hop_budget = 320
+        for mid in matched_ids:
+            if hop_budget <= 0:
+                break
+            for nbr in adj.get(mid, [])[:15]:
+                if nbr not in kept_ids and nbr in nodes_by_id:
+                    kept_ids.add(nbr)
+                    hop_budget -= 1
+                    if hop_budget <= 0:
+                        break
+
+        output_nodes = [n for n in all_nodes if n["id"] in kept_ids]
+        output_edges = [e for e in valid_edges if e["source"] in kept_ids and e["target"] in kept_ids]
+        truncated = len(output_nodes) < len(all_nodes)
+        mode = "search"
+
+    elif compact_if_large and (
+        counts_by_type["commit"] > max_commits_overview
+        or counts_by_type["pr"] > max_prs_overview
+        or counts_by_type["file"] > max_files_overview
+        or counts_by_type["theme"] > max_themes_overview
+        or len(all_nodes) > 850
+        or len(valid_edges) > 2500
+    ):
+        # Cap themes on huge repos while keeping core & highest-commit themes first
+        kept_theme_ids = overview_theme_ids[:max_themes_overview]
+        output_overview_theme_ids = kept_theme_ids
+        kept_ids = set(kept_theme_ids) | set(person_ids_ordered)
+
+        pr_nodes = sorted(
+            [n for n in all_nodes if n["type"] == "pr"],
+            key=lambda n: (
+                0 if (n.get("meta") or {}).get("state") == "open" else 1,
+                n.get("date") or "",
+            ),
+            reverse=False,
+        )
+        # Keep open PRs first, then newest PRs by date descending
+        open_prs_list = [n for n in pr_nodes if (n.get("meta") or {}).get("state") == "open"]
+        other_prs_list = sorted(
+            [n for n in pr_nodes if (n.get("meta") or {}).get("state") != "open"],
+            key=lambda n: n.get("date") or "",
+            reverse=True,
+        )
+        kept_prs = (open_prs_list + other_prs_list)[:max_prs_overview]
+        kept_pr_ids = {n["id"] for n in kept_prs}
+        kept_ids.update(kept_pr_ids)
+
+        issue_nodes = [n for n in all_nodes if n["type"] == "issue"]
+        open_issues_list = [n for n in issue_nodes if not (n.get("meta") or {}).get("is_closed")]
+        closed_issues_list = sorted(
+            [n for n in issue_nodes if (n.get("meta") or {}).get("is_closed")],
+            key=lambda n: n.get("date") or "",
+            reverse=True,
+        )
+        kept_ids.update(n["id"] for n in (open_issues_list + closed_issues_list)[:max_issues_overview])
+
+        # Commits linked to kept PRs + newest commits up to cap
+        pr_linked_commit_ids = {
+            e["target"]
+            for e in valid_edges
+            if e["type"] == "includes" and e["source"] in kept_pr_ids
+        }
+        commit_nodes = sorted(
+            [n for n in all_nodes if n["type"] == "commit"],
+            key=lambda n: (1 if n["id"] in pr_linked_commit_ids else 0, n.get("date") or ""),
+            reverse=True,
+        )
+        kept_ids.update(n["id"] for n in commit_nodes[:max_commits_overview])
+
+        # Top hotspot files
+        file_nodes = sorted(
+            [n for n in all_nodes if n["type"] == "file"],
+            key=lambda n: (
+                int((n.get("meta") or {}).get("commit_count") or 0),
+                n.get("date") or "",
+            ),
+            reverse=True,
+        )
+        kept_ids.update(n["id"] for n in file_nodes[:max_files_overview])
+
+        output_nodes = [n for n in all_nodes if n["id"] in kept_ids]
+        output_edges = [e for e in valid_edges if e["source"] in kept_ids and e["target"] in kept_ids]
+        truncated = True
+        mode = "compact"
+
+    loaded_by_type: dict[str, int] = defaultdict(int)
+    for n in output_nodes:
+        loaded_by_type[n["type"]] += 1
+
     return {
         "project_id": project_id,
         "project_name": project_name,
@@ -551,20 +792,23 @@ def build_project_graph_explorer(
         "default_branch": branch_ref,
         "min_date": min(all_dates) if all_dates else None,
         "max_date": max(all_dates) if all_dates else None,
-        "counts": {
-            "person": counts_by_type["person"],
-            "theme": counts_by_type["theme"],
-            "pr": counts_by_type["pr"],
-            "commit": counts_by_type["commit"],
-            "issue": counts_by_type["issue"],
-            "file": counts_by_type["file"],
-            "edges": len(valid_edges),
+        "truncated": truncated,
+        "mode": mode,
+        "counts": exact_counts,
+        "loaded_counts": {
+            "person": loaded_by_type["person"],
+            "theme": loaded_by_type["theme"],
+            "pr": loaded_by_type["pr"],
+            "commit": loaded_by_type["commit"],
+            "issue": loaded_by_type["issue"],
+            "file": loaded_by_type["file"],
+            "edges": len(output_edges),
         },
         "overview": {
-            "theme_ids": overview_theme_ids,
+            "theme_ids": output_overview_theme_ids,
             "person_ids": person_ids_ordered,
         },
         "uncertain_identity_matches": identities["uncertain_matches"],
-        "nodes": all_nodes,
-        "edges": valid_edges,
+        "nodes": output_nodes,
+        "edges": output_edges,
     }

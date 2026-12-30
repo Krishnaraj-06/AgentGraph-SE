@@ -170,7 +170,9 @@ THEME_RULES: tuple[ThemeRule, ...] = (
         text_patterns=(
             "qr code",
             "qr-code",
-            "scanner",
+            "qr scanner",
+            "barcode scanner",
+            "attendance scanner",
             "check-in",
             "checkin",
             "geofenc",
@@ -197,7 +199,8 @@ THEME_RULES: tuple[ThemeRule, ...] = (
             "csv export",
             "excel export",
             "export functionality",
-            "analytics",
+            "faculty analytics",
+            "attendance analytics",
         ),
     ),
     ThemeRule(
@@ -432,6 +435,19 @@ DOMAIN_STOPWORDS = {
 }
 
 
+def _compile_text_pattern(pat: str) -> re.Pattern[str]:
+    escaped = re.escape(pat)
+    prefix = r"\b" if pat[0].isalnum() else ""
+    suffix = r"\b" if pat[-1].isalnum() else ""
+    return re.compile(f"{prefix}{escaped}{suffix}")
+
+
+_COMPILED_THEME_TEXT_RES: dict[str, tuple[re.Pattern[str], ...]] = {
+    rule.theme_id: tuple(_compile_text_pattern(pat) for pat in rule.text_patterns)
+    for rule in THEME_RULES
+}
+
+
 def parse_changed_files(raw: str | None) -> tuple[list[str], bool]:
     """Return (file_list, files_fetched_bool)."""
     if raw is None:
@@ -480,8 +496,15 @@ def is_vague_message(message: str | None) -> bool:
     return False
 
 
-def _match_text_patterns(text: str, patterns: tuple[str, ...]) -> int:
+def _match_text_patterns(
+    text: str,
+    patterns: tuple[str, ...],
+    *,
+    compiled_res: tuple[re.Pattern[str], ...] | None = None,
+) -> int:
     lower = text.lower()
+    if compiled_res is not None:
+        return sum(1 for rx in compiled_res if rx.search(lower))
     hits = 0
     for pat in patterns:
         escaped = re.escape(pat)
@@ -501,10 +524,78 @@ def _match_file_patterns(clean_files: list[str], patterns: tuple[str, ...]) -> i
     return hits
 
 
-def _link_commit_to_prs(commit: Any, prs: list[Any]) -> list[Any]:
+def _build_pr_and_issue_indexes(prs: list[Any], issues: list[Any]) -> dict[str, Any]:
+    prs_by_sha: dict[str, list[Any]] = defaultdict(list)
+    pr_by_number: dict[int, Any] = {}
+    prs_by_head_branch: dict[str, list[Any]] = defaultdict(list)
+
+    for pr in prs:
+        pr_by_number[pr.number] = pr
+        head_b = (getattr(pr, "head_branch", None) or "").strip().lower()
+        if head_b and head_b not in ("main", "master", "develop"):
+            prs_by_head_branch[head_b].append(pr)
+        pr_shas_raw = getattr(pr, "commit_shas", None)
+        if pr_shas_raw:
+            try:
+                parsed = json.loads(pr_shas_raw)
+                if isinstance(parsed, list):
+                    for s in parsed:
+                        if s:
+                            prs_by_sha[str(s)].append(pr)
+            except Exception:
+                pass
+
+    issues_by_key_norm: dict[str, Any] = {}
+    for issue in issues:
+        key_norm = (getattr(issue, "issue_key", None) or "").strip()
+        if key_norm:
+            issues_by_key_norm[key_norm] = issue
+            issues_by_key_norm[key_norm.upper()] = issue
+
+    return {
+        "prs_by_sha": prs_by_sha,
+        "pr_by_number": pr_by_number,
+        "prs_by_head_branch": prs_by_head_branch,
+        "issues_by_key_norm": issues_by_key_norm,
+    }
+
+
+def _link_commit_to_prs(
+    commit: Any,
+    prs: list[Any],
+    *,
+    indexes: dict[str, Any] | None = None,
+) -> list[Any]:
     linked: list[Any] = []
     seen_nums: set[int] = set()
     first_line = (commit.message or "").splitlines()[0] if commit.message else ""
+
+    if indexes is not None:
+        for pr in indexes["prs_by_sha"].get(commit.sha, ()):
+            if pr.number not in seen_nums:
+                linked.append(pr)
+                seen_nums.add(pr.number)
+
+        for match in PR_NUMBER_RE.finditer(first_line):
+            num_str = next((g for g in match.groups() if g), None)
+            if not num_str:
+                continue
+            num = int(num_str)
+            if num in seen_nums:
+                continue
+            pr = indexes["pr_by_number"].get(num)
+            if pr is not None:
+                linked.append(pr)
+                seen_nums.add(num)
+
+        branch_match = MERGE_BRANCH_RE.match(first_line)
+        if branch_match:
+            branch_name = branch_match.group(1).strip().lower()
+            for pr in indexes["prs_by_head_branch"].get(branch_name, ()):
+                if pr.number not in seen_nums:
+                    linked.append(pr)
+                    seen_nums.add(pr.number)
+        return linked
 
     for pr in prs:
         pr_shas_raw = getattr(pr, "commit_shas", None)
@@ -541,13 +632,20 @@ def _link_commit_to_prs(commit: Any, prs: list[Any]) -> list[Any]:
     return linked
 
 
-def _link_commit_to_issues(commit: Any, linked_prs: list[Any], issues: list[Any]) -> list[Any]:
+def _link_commit_to_issues(
+    commit: Any,
+    linked_prs: list[Any],
+    issues: list[Any],
+    *,
+    indexes: dict[str, Any] | None = None,
+) -> list[Any]:
     if not issues:
         return []
-    text_sources = [commit.message or ""]
+    text_sources = [commit.message or "", getattr(commit, "branch", "") or ""]
     for pr in linked_prs:
         text_sources.append(pr.title or "")
         text_sources.append(getattr(pr, "body", "") or "")
+        text_sources.append(getattr(pr, "head_branch", "") or "")
     combined = "\n".join(text_sources)
 
     referenced_keys: set[str] = set()
@@ -559,7 +657,20 @@ def _link_commit_to_issues(commit: Any, linked_prs: list[Any], issues: list[Any]
     for m in JIRA_KEY_RE.finditer(combined):
         referenced_keys.add(m.group(1).upper())
 
-    matched: list[Any] = []
+    if indexes is not None:
+        if not referenced_keys:
+            return []
+        key_map = indexes["issues_by_key_norm"]
+        matched: list[Any] = []
+        seen_ids: set[int] = set()
+        for rkey in referenced_keys:
+            iss = key_map.get(rkey) or key_map.get(rkey.upper())
+            if iss is not None and id(iss) not in seen_ids:
+                seen_ids.add(id(iss))
+                matched.append(iss)
+        return matched
+
+    matched = []
     for issue in issues:
         key_norm = (issue.issue_key or "").strip()
         if key_norm in referenced_keys or key_norm.upper() in referenced_keys:
@@ -640,9 +751,10 @@ def classify_commit_theme(
     reasons: dict[str, list[str]] = defaultdict(list)
 
     for rule in THEME_RULES:
-        pr_hits = _match_text_patterns(pr_issue_text, rule.text_patterns) if pr_issue_text.strip() else 0
+        compiled = _COMPILED_THEME_TEXT_RES.get(rule.theme_id)
+        pr_hits = _match_text_patterns(pr_issue_text, rule.text_patterns, compiled_res=compiled) if pr_issue_text.strip() else 0
         file_hits = _match_file_patterns(clean_files, rule.file_patterns) if clean_files else 0
-        msg_hits = _match_text_patterns(msg_text, rule.text_patterns) if msg_text else 0
+        msg_hits = _match_text_patterns(msg_text, rule.text_patterns, compiled_res=compiled) if msg_text else 0
 
         if pr_hits:
             scores[rule.theme_id] += 3.0 * pr_hits
@@ -983,6 +1095,7 @@ def build_project_timeline(
     cached_theme_labels: dict[str, dict[str, str]] | None = None,
     ai_model_used: str | None = None,
     now: datetime | None = None,
+    identities: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Build the full View 2 Timeline payload from real repository records.
@@ -1006,11 +1119,13 @@ def build_project_timeline(
         reverse=True,
     )
 
-    identities = resolve_contributor_identities(
-        unique_commits, prs, matches=identity_matches, now=ref_now
-    )
+    if identities is None:
+        identities = resolve_contributor_identities(
+            unique_commits, prs, matches=identity_matches, now=ref_now
+        )
     # Build lookup from raw login/email/name -> resolved contributor
     contributor_by_id = {c["id"]: c for c in identities["all_contributors"]}
+    lookup_indexes = _build_pr_and_issue_indexes(prs, issues)
 
     def resolve_person_for_commit(commit: Any) -> dict[str, Any]:
         email = (getattr(commit, "author_email", None) or "").strip().lower()
@@ -1049,8 +1164,8 @@ def build_project_timeline(
         if not files_fetched:
             missing_files_count += 1
         clean_files, _ = split_clean_and_noise_files(raw_files)
-        linked_prs = _link_commit_to_prs(c, prs)
-        linked_issues = _link_commit_to_issues(c, linked_prs, issues)
+        linked_prs = _link_commit_to_prs(c, prs, indexes=lookup_indexes)
+        linked_issues = _link_commit_to_issues(c, linked_prs, issues, indexes=lookup_indexes)
         theme_id, theme_label, evidence_reasons = classify_commit_theme(
             c, linked_prs, linked_issues
         )

@@ -103,6 +103,8 @@ def build_project_people(
     identity_matches: list[Any] | None = None,
     cached_theme_labels: dict[str, dict[str, str]] | None = None,
     now: datetime | None = None,
+    identities: dict[str, Any] | None = None,
+    timeline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Build the full View 3 People payload from real repository data.
@@ -126,20 +128,23 @@ def build_project_people(
                 dedup[c.sha] = c
     unique_commits = list(dedup.values())
 
-    identities = resolve_contributor_identities(
-        unique_commits, prs, matches=identity_matches, now=ref_now
-    )
-    timeline = build_project_timeline(
-        project_id=project_id,
-        project_name=project_name,
-        github_repo=github_repo,
-        commits=unique_commits,
-        prs=prs,
-        issues=issues,
-        identity_matches=identity_matches,
-        cached_theme_labels=cached_theme_labels,
-        now=ref_now,
-    )
+    if identities is None:
+        identities = resolve_contributor_identities(
+            unique_commits, prs, matches=identity_matches, now=ref_now
+        )
+    if timeline is None:
+        timeline = build_project_timeline(
+            project_id=project_id,
+            project_name=project_name,
+            github_repo=github_repo,
+            commits=unique_commits,
+            prs=prs,
+            issues=issues,
+            identity_matches=identity_matches,
+            cached_theme_labels=cached_theme_labels,
+            now=ref_now,
+            identities=identities,
+        )
 
     repo_url_base = f"https://github.com/{github_repo}" if github_repo else None
     all_contributors = identities["all_contributors"]

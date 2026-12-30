@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from app.graph.explorer import build_project_graph_explorer
@@ -244,3 +244,90 @@ def test_explorer_emits_activity_date_bounds_and_uncertain_matches() -> None:
     assert worked_face["date_start"] == "2025-10-01"
     assert worked_face["date_end"] == "2025-10-01"
     assert len(result["uncertain_identity_matches"]) == 1
+
+
+def test_explorer_compact_focus_and_search_modes_scale_large_repos() -> None:
+    now = datetime(2026, 12, 24, tzinfo=timezone.utc)
+    commits = []
+    for idx in range(500):
+        sha = f"{idx:040x}"
+        commits.append(
+            _commit(
+                sha,
+                now - timedelta(hours=idx),
+                f"feat(core): update handler_{idx:03d}" if idx > 0 else "fix: needle legacy bug in auth_legacy.py",
+                author_name="Alice Chen",
+                author_email="alice@example.com",
+                author_login="alice-chen",
+                changed_files=[f"src/mod_{idx % 40}.py"] + (["src/auth_legacy.py"] if idx == 499 else []),
+            )
+        )
+    prs = [
+        _pr(
+            idx + 1,
+            f"PR #{idx + 1} changes",
+            author="alice-chen",
+            created_at=now - timedelta(days=idx),
+            commit_shas=[commits[idx].sha],
+        )
+        for idx in range(20)
+    ]
+
+    compact = build_project_graph_explorer(
+        project_id="proj-large",
+        project_name="LargeRepo",
+        github_repo="acme/large",
+        default_branch="main",
+        commits=commits,
+        prs=prs,
+        issues=[],
+        now=now,
+        compact_if_large=True,
+        max_commits_overview=60,
+        max_prs_overview=10,
+        max_files_overview=25,
+    )
+    assert compact["truncated"] is True
+    assert compact["mode"] == "compact"
+    # Exact repository totals remain accurate even in compact payload mode
+    assert compact["counts"]["commit"] == 500
+    assert compact["counts"]["pr"] == 20
+    assert compact["loaded_counts"]["commit"] == 60
+    assert compact["loaded_counts"]["pr"] == 10
+    assert compact["loaded_counts"]["file"] <= 25
+    assert compact["loaded_counts"]["theme"] <= 120
+    loaded_node_ids = {n["id"] for n in compact["nodes"]}
+    assert set(compact["overview"]["theme_ids"]).issubset(loaded_node_ids)
+
+    oldest_sha = commits[499].sha
+    assert not any(n["id"] == f"commit:{oldest_sha}" for n in compact["nodes"])
+
+    focused = build_project_graph_explorer(
+        project_id="proj-large",
+        project_name="LargeRepo",
+        github_repo="acme/large",
+        default_branch="main",
+        commits=commits,
+        prs=prs,
+        issues=[],
+        now=now,
+        focus_id=f"commit:{oldest_sha}",
+    )
+    assert focused["mode"] == "focus"
+    assert any(n["id"] == f"commit:{oldest_sha}" for n in focused["nodes"])
+    assert any(n["id"] == "file:src/auth_legacy.py" for n in focused["nodes"])
+
+    searched = build_project_graph_explorer(
+        project_id="proj-large",
+        project_name="LargeRepo",
+        github_repo="acme/large",
+        default_branch="main",
+        commits=commits,
+        prs=prs,
+        issues=[],
+        now=now,
+        search_query="auth_legacy.py",
+    )
+    assert searched["mode"] == "search"
+    assert any(n["id"] == "file:src/auth_legacy.py" for n in searched["nodes"])
+    assert any(n["id"] == f"commit:{oldest_sha}" for n in searched["nodes"])

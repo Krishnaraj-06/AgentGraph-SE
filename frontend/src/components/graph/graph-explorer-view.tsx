@@ -41,6 +41,11 @@ interface GraphExplorerViewProps {
   explorer: ProjectExplorerResponse;
   onOpenPeople?: () => void;
   onOpenTimeline?: () => void;
+  onFetchSubgraph?: (opts: {
+    focusId?: string;
+    q?: string;
+    full?: boolean;
+  }) => Promise<ProjectExplorerResponse>;
 }
 
 const NODE_TYPE_META: Record<
@@ -265,6 +270,7 @@ export function GraphExplorerView({
   explorer,
   onOpenPeople,
   onOpenTimeline,
+  onFetchSubgraph,
 }: GraphExplorerViewProps) {
   const prefersReducedMotion = useReducedMotion();
 
@@ -305,6 +311,28 @@ export function GraphExplorerView({
   const [liveStatus, setLiveStatus] = useState("");
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const [extraNodes, setExtraNodes] = useState<ExplorerNode[]>([]);
+  const [extraEdges, setExtraEdges] = useState<ExplorerEdge[]>([]);
+  const [loadedFull, setLoadedFull] = useState(false);
+  const [loadingSubgraph, setLoadingSubgraph] = useState(false);
+  const fetchedFocusRef = useRef<Set<string>>(new Set());
+  const fetchedQueriesRef = useRef<Set<string>>(new Set());
+
+  const mergePayload = (sub: ProjectExplorerResponse, markFull = false) => {
+    setExtraNodes((prev) => {
+      const seen = new Map<string, ExplorerNode>();
+      for (const n of prev) seen.set(n.id, n);
+      for (const n of sub.nodes) seen.set(n.id, n);
+      return Array.from(seen.values());
+    });
+    setExtraEdges((prev) => {
+      const seen = new Map<string, ExplorerEdge>();
+      for (const e of prev) seen.set(e.id, e);
+      for (const e of sub.edges) seen.set(e.id, e);
+      return Array.from(seen.values());
+    });
+    if (markFull) setLoadedFull(true);
+  };
 
   // Switch cleanly to compact List mode on small screens by default if not focused
   useEffect(() => {
@@ -328,6 +356,11 @@ export function GraphExplorerView({
     setOverviewThemeLimit(INITIAL_OVERVIEW_LIMIT);
     setOverviewPersonLimit(INITIAL_OVERVIEW_LIMIT);
     setZoom(1);
+    setExtraNodes([]);
+    setExtraEdges([]);
+    setLoadedFull(false);
+    fetchedFocusRef.current = new Set();
+    fetchedQueriesRef.current = new Set();
   }, [explorer.project_id]);
 
   // Escape key closes the inspector side panel cleanly (non-modal inspector behavior)
@@ -342,16 +375,32 @@ export function GraphExplorerView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [panelTarget]);
 
+  const mergedNodes = useMemo(() => {
+    if (extraNodes.length === 0) return explorer.nodes;
+    const map = new Map<string, ExplorerNode>();
+    for (const n of explorer.nodes) map.set(n.id, n);
+    for (const n of extraNodes) map.set(n.id, n);
+    return Array.from(map.values());
+  }, [explorer.nodes, extraNodes]);
+
+  const mergedEdges = useMemo(() => {
+    if (extraEdges.length === 0) return explorer.edges;
+    const map = new Map<string, ExplorerEdge>();
+    for (const e of explorer.edges) map.set(e.id, e);
+    for (const e of extraEdges) map.set(e.id, e);
+    return Array.from(map.values());
+  }, [explorer.edges, extraEdges]);
+
   const nodeMap = useMemo(() => {
     const m = new Map<string, ExplorerNode>();
-    for (const n of explorer.nodes) m.set(n.id, n);
+    for (const n of mergedNodes) m.set(n.id, n);
     return m;
-  }, [explorer.nodes]);
+  }, [mergedNodes]);
 
   // Filtered adjacency map respecting Type & Date filters (plus keeping current root reachable)
   const adjacency = useMemo(() => {
     const map = new Map<string, TreeNeighbor[]>();
-    for (const edge of explorer.edges) {
+    for (const edge of mergedEdges) {
       const src = nodeMap.get(edge.source);
       const tgt = nodeMap.get(edge.target);
       if (!src || !tgt) continue;
@@ -369,7 +418,7 @@ export function GraphExplorerView({
       }
     }
     return map;
-  }, [explorer.edges, nodeMap, dateFrom, dateTo, enabledTypes, focusId]);
+  }, [mergedEdges, nodeMap, dateFrom, dateTo, enabledTypes, focusId]);
 
   const overviewThemes = useMemo(() => {
     return explorer.overview.theme_ids
@@ -387,10 +436,29 @@ export function GraphExplorerView({
       );
   }, [explorer.overview.person_ids, nodeMap, dateFrom, dateTo]);
 
+  // Debounced server-side search when large repo graph is initially sliced
+  useEffect(() => {
+    const q = search.trim();
+    if (!explorer.truncated || loadedFull || !onFetchSubgraph || q.length < 2) return;
+    const norm = q.toLowerCase();
+    if (fetchedQueriesRef.current.has(norm)) return;
+    const timer = window.setTimeout(() => {
+      fetchedQueriesRef.current.add(norm);
+      setLoadingSubgraph(true);
+      onFetchSubgraph({ q })
+        .then((res) => mergePayload(res))
+        .catch(() => {
+          fetchedQueriesRef.current.delete(norm);
+        })
+        .finally(() => setLoadingSubgraph(false));
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [search, explorer.truncated, loadedFull, onFetchSubgraph]);
+
   const searchMatches = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return [];
-    return explorer.nodes
+    return mergedNodes
       .filter((n) => {
         if (!enabledTypes.has(n.type)) return false;
         if (!matchesDateWindow(n.date_start ?? n.date, n.date_end ?? n.date, dateFrom, dateTo)) return false;
@@ -401,14 +469,28 @@ export function GraphExplorerView({
         );
       })
       .slice(0, 60);
-  }, [explorer.nodes, search, enabledTypes, dateFrom, dateTo]);
+  }, [mergedNodes, search, enabledTypes, dateFrom, dateTo]);
 
   const focusNode = focusId ? nodeMap.get(focusId) ?? null : null;
+
+  const ensureNeighborhoodLoaded = (nodeId: string) => {
+    if (!explorer.truncated || loadedFull || !onFetchSubgraph) return;
+    if (fetchedFocusRef.current.has(nodeId)) return;
+    fetchedFocusRef.current.add(nodeId);
+    setLoadingSubgraph(true);
+    onFetchSubgraph({ focusId: nodeId })
+      .then((res) => mergePayload(res))
+      .catch(() => {
+        fetchedFocusRef.current.delete(nodeId);
+      })
+      .finally(() => setLoadingSubgraph(false));
+  };
 
   const selectFocusNode = (nodeId: string, pushHistory = true) => {
     if (pushHistory && focusId && focusId !== nodeId) {
       setHistory((prev) => [...prev.slice(-12), focusId]);
     }
+    ensureNeighborhoodLoaded(nodeId);
     setFocusId(nodeId);
     setExpandedNodeIds(new Set());
     setExpandedCommitClusters(new Set());
@@ -692,6 +774,10 @@ export function GraphExplorerView({
   }, [activePanelNode, adjacency]);
 
   const toggleExpandNode = (nodeId: string) => {
+    const willExpand = !expandedNodeIds.has(nodeId);
+    if (willExpand) {
+      ensureNeighborhoodLoaded(nodeId);
+    }
     setExpandedNodeIds((prev) => {
       const next = new Set(prev);
       if (next.has(nodeId)) next.delete(nodeId);
@@ -854,6 +940,39 @@ export function GraphExplorerView({
               );
             })}
           </div>
+
+          {explorer.truncated && !loadedFull && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/5 px-3.5 py-2.5 text-xs">
+              <div className="flex items-center gap-2 text-foreground">
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+                <span>
+                  <strong>Large repository fast mode:</strong>{" "}
+                  showing {mergedNodes.length.toLocaleString()} key entities ({explorer.counts.commit.toLocaleString()} total commits indexed). Click any item or search to load its complete neighborhood
+                  {loadingSubgraph ? " (fetching neighborhood...)" : ""}.
+                </span>
+              </div>
+              {onFetchSubgraph && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={loadingSubgraph}
+                  onClick={() => {
+                    setLoadingSubgraph(true);
+                    onFetchSubgraph({ full: true })
+                      .then((res) => {
+                        mergePayload(res, true);
+                        setLiveStatus("Loaded complete repository connection graph.");
+                      })
+                      .finally(() => setLoadingSubgraph(false));
+                  }}
+                  className="shrink-0 h-7 text-xs"
+                >
+                  Load Full Graph
+                </Button>
+              )}
+            </div>
+          )}
         </CardContent>
       </Card>
 

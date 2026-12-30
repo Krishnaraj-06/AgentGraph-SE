@@ -67,6 +67,7 @@ import {
   type ProjectNextStepsResponse,
   type ProjectPeopleResponse,
   type ProjectTimelineResponse,
+  type ProjectVerificationReport,
   type TimelineItem,
   type TimelinePeriodItem,
 } from "@/lib/graph-api";
@@ -255,6 +256,28 @@ export default function GraphPage({ params, searchParams }: Props) {
     explorerFetching;
   const prefersReducedMotion = useReducedMotion();
   const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [verifyReport, setVerifyReport] = useState<ProjectVerificationReport | null>(null);
+  const [verifyLoading, setVerifyLoading] = useState(false);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setVerifyReport(null);
+    setVerifyError(null);
+  }, [selectedProjectId]);
+
+  const handleRunVerification = async () => {
+    if (!selectedProjectId) return;
+    setVerifyLoading(true);
+    setVerifyError(null);
+    try {
+      const report = await graphApi.verifyProject(workspace, selectedProjectId);
+      setVerifyReport(report);
+    } catch {
+      setVerifyError("Could not run accuracy audit for this project.");
+    } finally {
+      setVerifyLoading(false);
+    }
+  };
 
   const handleRefresh = () => {
     void refetchOverview();
@@ -346,12 +369,26 @@ export default function GraphPage({ params, searchParams }: Props) {
             <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
           </Button>
           {selectedProjectId && (
-            <Button asChild size="sm" variant="outline" className="h-8 gap-1.5 rounded-xl text-xs">
-              <Link href={`/${workspace}/copilot?project=${selectedProjectId}`}>
-                <MessageSquareCode className="h-3.5 w-3.5 text-primary" />
-                <span>Ask Copilot</span>
-              </Link>
-            </Button>
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={handleRunVerification}
+                disabled={verifyLoading}
+                className="h-8 gap-1.5 rounded-xl text-xs"
+                title="Verify Graph counts and Copilot accuracy against raw repository data"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-[#166534]" />
+                <span>{verifyLoading ? "Verifying..." : "Verify Accuracy"}</span>
+              </Button>
+              <Button asChild size="sm" variant="outline" className="h-8 gap-1.5 rounded-xl text-xs">
+                <Link href={`/${workspace}/copilot?project=${selectedProjectId}`}>
+                  <MessageSquareCode className="h-3.5 w-3.5 text-primary" />
+                  <span>Ask Copilot</span>
+                </Link>
+              </Button>
+            </>
           )}
         </div>
       </div>
@@ -420,6 +457,105 @@ export default function GraphPage({ params, searchParams }: Props) {
             Retry
           </Button>
         </Alert>
+      )}
+
+      {verifyError && <Alert variant="error">{verifyError}</Alert>}
+
+      {verifyReport && (
+        <Card className="border-border/80 bg-card/95">
+          <CardHeader className="pb-2 flex flex-row flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck
+                className={cn(
+                  "h-4 w-4",
+                  verifyReport.overall_status === "verified" ? "text-[#166534]" : "text-[#b4690e]"
+                )}
+              />
+              <CardTitle className="text-sm font-semibold">
+                Ground-Truth Audit · {verifyReport.project_name}
+              </CardTitle>
+              <span
+                className={cn(
+                  "rounded-full px-2 py-0.5 text-[10px] font-semibold",
+                  verifyReport.overall_status === "verified"
+                    ? "bg-[#166534]/15 text-[#166534]"
+                    : "bg-[#b4690e]/15 text-[#b4690e]"
+                )}
+              >
+                {verifyReport.summary.oracle_passed}/{verifyReport.summary.oracle_total} Oracles ({verifyReport.summary.accuracy_pct}%) · Parity {verifyReport.summary.parity_passed}/{verifyReport.summary.parity_total} · Hallucinations {verifyReport.summary.hallucination_rate}
+                {verifyReport.summary.duration_ms != null ? ` · ${verifyReport.summary.duration_ms} ms` : ""}
+              </span>
+            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 text-xs"
+              onClick={() => setVerifyReport(null)}
+            >
+              Close
+            </Button>
+          </CardHeader>
+          <CardContent className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                Cross-Layer Parity (Postgres ↔ Copilot ↔ Explorer ↔ Neo4j)
+              </p>
+              {verifyReport.parity_checks.map((pc) => (
+                <div
+                  key={pc.check}
+                  className="flex items-start justify-between gap-2 rounded-lg border border-border/60 bg-secondary/25 px-2.5 py-1.5 text-xs"
+                >
+                  <div>
+                    <div className="font-medium text-foreground">{pc.check}</div>
+                    <div className="text-[11px] text-muted-foreground">{pc.detail}</div>
+                  </div>
+                  <span
+                    className={cn(
+                      "shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase",
+                      pc.status === "pass"
+                        ? "bg-[#166534]/15 text-[#166534]"
+                        : pc.status === "skipped"
+                        ? "bg-secondary text-muted-foreground"
+                        : "bg-destructive/15 text-destructive"
+                    )}
+                  >
+                    {pc.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                Independent Oracle & Zero-Hallucination Benchmarks
+              </p>
+              {verifyReport.oracle_qa_checks.map((oc) => (
+                <div
+                  key={oc.category}
+                  className="flex items-start justify-between gap-2 rounded-lg border border-border/60 bg-secondary/25 px-2.5 py-1.5 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-foreground truncate">
+                      {oc.category} · <span className="font-normal text-muted-foreground">{oc.expected}</span>
+                    </div>
+                    <div className="text-[11px] text-muted-foreground truncate">
+                      {oc.actual_badge ?? "Answer"}: {oc.actual_summary}
+                    </div>
+                  </div>
+                  <span
+                    className={cn(
+                      "shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase",
+                      oc.status === "pass"
+                        ? "bg-[#166534]/15 text-[#166534]"
+                        : "bg-destructive/15 text-destructive"
+                    )}
+                  >
+                    {oc.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
       )}
 
       {projectsLoading && projects.length === 0 ? (
@@ -504,6 +640,9 @@ export default function GraphPage({ params, searchParams }: Props) {
                   explorer={projectExplorer}
                   onOpenPeople={() => setActiveTab("people")}
                   onOpenTimeline={() => setActiveTab("timeline")}
+                  onFetchSubgraph={(opts) =>
+                    graphApi.getProjectExplorer(workspace, selectedProjectId, opts)
+                  }
                 />
               ) : (
                 <Card className="border-dashed">

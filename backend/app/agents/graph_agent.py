@@ -59,6 +59,7 @@ class GraphAgent:
         developer_collaboration: list[dict[str, Any]] = []
         top_hotspots: list[dict[str, Any]] = []
         pr_branches: list[dict[str, Any]] = []
+        cochange_pairs: list[dict[str, Any]] = []
         matched_subgraph: list[dict[str, Any]] = []
 
         try:
@@ -105,29 +106,52 @@ class GraphAgent:
                 if rt:
                     relationships_by_type[rt] = r.get("count", 0)
 
-            # 3. Issue references (Commit -> Issue, strictly scoped to project)
+            # 3. Issue references (Commit or PR -> Issue, strictly scoped to project)
             ref_rows = await run_query(
                 """
-                MATCH (c:Commit)-[r:REFERENCES]->(i:Issue)
-                WHERE c.project_id = $project_id AND i.project_id = $project_id
-                OPTIONAL MATCH (d:Developer)-[:AUTHORED]->(c)
-                RETURN c.sha AS sha, c.message AS commit_message,
-                       coalesce(d.name, c.author_name, '') AS author,
-                       i.issue_key AS issue_key, i.summary AS issue_summary, i.status AS issue_status
-                LIMIT 15
+                MATCH (src)-[r:REFERENCES]->(i:Issue)
+                WHERE src.project_id = $project_id AND i.project_id = $project_id
+                OPTIONAL MATCH (d:Developer)-[:AUTHORED|CREATED_PR]->(src)
+                RETURN head(labels(src)) AS src_type,
+                       coalesce(left(src.sha, 7), 'PR #' + toString(src.number), '') AS ref_id,
+                       coalesce(src.message, src.title, '') AS ref_text,
+                       coalesce(d.name, src.author_name, '') AS author,
+                       i.issue_key AS issue_key, i.summary AS issue_summary,
+                       i.status AS issue_status, coalesce(i.source, 'github') AS issue_source,
+                       coalesce(i.sprint_name, '') AS sprint_name
+                LIMIT 20
                 """,
                 {"project_id": project_id_str},
             )
             issue_references = [
                 {
-                    "commit_sha": r.get("sha", "")[:7],
-                    "commit_message": (r.get("commit_message") or "").splitlines()[0][:60],
+                    "src_type": r.get("src_type") or "Commit",
+                    "commit_sha": r.get("ref_id") or "",
+                    "commit_message": (r.get("ref_text") or "").splitlines()[0][:60],
                     "author": r.get("author"),
                     "issue_key": r.get("issue_key"),
                     "issue_summary": r.get("issue_summary"),
                     "issue_status": r.get("issue_status"),
+                    "issue_source": r.get("issue_source") or "github",
+                    "sprint_name": r.get("sprint_name") or "",
                 }
                 for r in ref_rows
+            ]
+
+            # 3b. Jira Sprint summary in Neo4j
+            sprint_rows = await run_query(
+                """
+                MATCH (i:Issue)-[:IN_SPRINT]->(s:Sprint {project_id: $project_id})
+                RETURN s.name AS sprint_name, count(i) AS issue_count
+                ORDER BY issue_count DESC
+                LIMIT 10
+                """,
+                {"project_id": project_id_str},
+            )
+            graph_sprints = [
+                {"name": r.get("sprint_name"), "issues": r.get("issue_count", 0)}
+                for r in sprint_rows
+                if r.get("sprint_name")
             ]
 
             # 4. Top modified files (File hotspots in graph)
@@ -181,14 +205,36 @@ class GraphAgent:
                 for r in pr_rows
             ]
 
-            # 7. Search term subgraph lookup in Neo4j scoped to project
+            # 7. Co-changed file pairs in Neo4j
+            cochange_rows = await run_query(
+                """
+                MATCH (f1:File {project_id: $project_id})-[r:CO_CHANGED]-(f2:File {project_id: $project_id})
+                WHERE f1.path < f2.path
+                RETURN f1.path AS file_a, f2.path AS file_b, coalesce(r.weight, 2) AS weight
+                ORDER BY weight DESC
+                LIMIT 10
+                """,
+                {"project_id": project_id_str},
+            )
+            cochange_pairs = [
+                {
+                    "file_a": r.get("file_a"),
+                    "file_b": r.get("file_b"),
+                    "shared_commits": int(r.get("weight") or 2),
+                }
+                for r in cochange_rows
+                if r.get("file_a") and r.get("file_b")
+            ]
+
+            # 8. Search term subgraph lookup in Neo4j scoped to project
             if search_term:
                 terms = [
                     tok
-                    for tok in re.findall(r"[a-zA-Z0-9_./-]{3,}", search_term.lower())
-                    if tok not in _GRAPH_SEARCH_STOPWORDS
-                ][:5]
-                if terms:
+                    for tok in re.findall(r"[a-zA-Z0-9_./#-]{2,}", search_term.lower())
+                    if tok.lstrip("#") not in _GRAPH_SEARCH_STOPWORDS and (len(tok) >= 3 or tok.startswith("#"))
+                ][:6]
+                normalized_terms = [t.lstrip("#") for t in terms]
+                if normalized_terms:
                     search_rows = await run_query(
                         """
                         MATCH (n)-[r]-(m)
@@ -200,17 +246,18 @@ class GraphAgent:
                             toLower(coalesce(n.issue_key, '')) CONTAINS term OR
                             toLower(coalesce(n.summary, '')) CONTAINS term OR
                             toLower(coalesce(n.title, '')) CONTAINS term OR
+                            toString(coalesce(n.number, '')) = term OR
                             toLower(coalesce(n.sha, '')) STARTS WITH term OR
                             toLower(coalesce(n.message, '')) CONTAINS term
                           )
                         RETURN head(labels(n)) AS src_type,
-                               coalesce(n.name, n.path, n.issue_key, n.title, left(n.sha, 7), '') AS src_label,
+                               coalesce(n.name, n.path, n.issue_key, CASE WHEN n.number IS NOT NULL THEN 'PR #' + toString(n.number) ELSE null END, n.title, left(n.sha, 7), '') AS src_label,
                                type(r) AS rel_type,
                                head(labels(m)) AS dst_type,
-                               coalesce(m.name, m.path, m.issue_key, m.title, left(m.sha, 7), '') AS dst_label
-                        LIMIT 15
+                               coalesce(m.name, m.path, m.issue_key, CASE WHEN m.number IS NOT NULL THEN 'PR #' + toString(m.number) ELSE null END, m.title, left(m.sha, 7), '') AS dst_label
+                        LIMIT 20
                         """,
-                        {"project_id": project_id_str, "terms": terms},
+                        {"project_id": project_id_str, "terms": normalized_terms},
                     )
                     matched_subgraph = [
                         {
@@ -229,6 +276,9 @@ class GraphAgent:
             logger.warning("Neo4j query failed or Neo4j unavailable: %s", exc)
             neo4j_available = False
 
+        if "graph_sprints" not in locals():
+            graph_sprints = []
+
         total_nodes = sum(nodes_by_label.values())
         total_relationships = sum(relationships_by_type.values())
 
@@ -242,6 +292,8 @@ class GraphAgent:
                 "Branch": build_stats.get("branches", 0),
                 "PullRequest": build_stats.get("pull_requests", 0),
                 "Issue": build_stats.get("issues", 0),
+                "Sprint": build_stats.get("sprints", 0),
+                "Epic": build_stats.get("epics", 0),
             }
             nodes_by_label = {k: v for k, v in nodes_by_label.items() if v > 0}
             total_nodes = sum(nodes_by_label.values())
@@ -259,9 +311,11 @@ class GraphAgent:
             "nodes_by_label": nodes_by_label,
             "relationships_by_type": relationships_by_type,
             "issue_references": issue_references,
+            "sprints": graph_sprints,
             "developer_collaboration": developer_collaboration,
             "top_hotspots": top_hotspots,
             "pr_branches": pr_branches,
+            "cochange_pairs": cochange_pairs,
             "matched_subgraph": matched_subgraph,
         }
 
@@ -306,6 +360,16 @@ class GraphAgent:
                     id=f"{collab['dev1']}<->{collab['dev2']}",
                     title=f"WORKED_WITH: {collab['dev1']} & {collab['dev2']}",
                     detail=f"Weight: {collab['collaborations']} co-modified commits/files",
+                )
+            )
+
+        for pair in summary.get("cochange_pairs", [])[:2]:
+            evidence.append(
+                CopilotEvidence(
+                    type="graph_relationship",
+                    id=f"{pair['file_a']}<->{pair['file_b']}",
+                    title=f"CO_CHANGED: {pair['file_a']} <-> {pair['file_b']}",
+                    detail=f"Co-modified together across {pair['shared_commits']} focused commits",
                 )
             )
 

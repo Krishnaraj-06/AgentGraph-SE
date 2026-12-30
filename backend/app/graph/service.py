@@ -76,6 +76,10 @@ class GraphConstructionService:
                 title = title.splitlines()[0][:80]
             elif label == "Issue":
                 title = str(properties.get("summary") or properties.get("issue_key") or "Issue")
+            elif label == "Sprint":
+                title = f"Sprint: {properties.get('name') or 'Unnamed'}"
+            elif label == "Epic":
+                title = f"Epic {properties.get('issue_key') or ''}: {properties.get('summary') or ''}".strip(": ")
 
             nodes_by_id[node_id] = {
                 "id": node_id,
@@ -97,6 +101,36 @@ class GraphConstructionService:
         return {
             "nodes": list(nodes_by_id.values()),
             "relationships": relationships,
+        }
+
+    async def get_project_graph_counts(self, project_id: str) -> dict[str, Any]:
+        """Return lightweight label/edge counts directly from Neo4j without serializing the full graph."""
+        node_rows = await run_query(
+            """
+            MATCH (n)
+            WHERE n.id = $project_id OR n.project_id = $project_id
+            RETURN head(labels(n)) AS label, count(n) AS cnt
+            """,
+            {"project_id": project_id},
+        )
+        counts_by_label: dict[str, int] = {
+            r["label"]: int(r["cnt"] or 0)
+            for r in node_rows
+            if r.get("label")
+        }
+        rel_rows = await run_query(
+            """
+            MATCH (s)-[r]->(t)
+            WHERE s.project_id = $project_id OR t.project_id = $project_id OR s.id = $project_id OR t.id = $project_id
+            RETURN count(r) AS total_rels
+            """,
+            {"project_id": project_id},
+        )
+        total_rels = int((rel_rows[0].get("total_rels") if rel_rows else 0) or 0)
+        return {
+            "counts_by_label": counts_by_label,
+            "total_nodes": sum(counts_by_label.values()),
+            "total_relationships": total_rels,
         }
 
     async def build_project_graph(
@@ -128,6 +162,8 @@ class GraphConstructionService:
             "branches": 0,
             "pull_requests": 0,
             "issues": 0,
+            "sprints": 0,
+            "epics": 0,
             "relationships": 0,
         }
         
@@ -153,6 +189,11 @@ class GraphConstructionService:
                 "summary": issue.summary[:500],
                 "status": issue.status,
                 "priority": issue.priority or "",
+                "issue_type": getattr(issue, "issue_type", None) or "",
+                "sprint_name": getattr(issue, "sprint_name", None) or "",
+                "epic_key": getattr(issue, "epic_key", None) or "",
+                "assignee": getattr(issue, "assignee", None) or "",
+                "reporter": getattr(issue, "reporter", None) or "",
                 "url": issue.url or "",
                 "is_closed": issue.is_closed,
             }
@@ -168,6 +209,11 @@ class GraphConstructionService:
                 i.summary = row.summary,
                 i.status = row.status,
                 i.priority = row.priority,
+                i.issue_type = row.issue_type,
+                i.sprint_name = row.sprint_name,
+                i.epic_key = row.epic_key,
+                i.assignee = row.assignee,
+                i.reporter = row.reporter,
                 i.url = row.url,
                 i.is_closed = row.is_closed,
                 i.updated_at = datetime()
@@ -183,6 +229,77 @@ class GraphConstructionService:
             """,
             issue_nodes,
         )
+
+        # Create Sprint & Epic nodes and link Issues -> Sprint / Epic for Jira & sprint-tracked issues
+        sprint_nodes: dict[str, dict[str, Any]] = {}
+        sprint_edges: list[dict[str, Any]] = []
+        epic_nodes: dict[str, dict[str, Any]] = {}
+        epic_edges: list[dict[str, Any]] = []
+        for issue in issues:
+            iid = f"{project_id_str}:{issue.source}:{issue.external_id}"
+            sp_name = (getattr(issue, "sprint_name", None) or "").strip()
+            if sp_name:
+                if sp_name not in sprint_nodes:
+                    sprint_nodes[sp_name] = {"name": sp_name, "project_id": project_id_str}
+                sprint_edges.append({"issue_id": iid, "sprint_name": sp_name, "project_id": project_id_str})
+            ep_key = (getattr(issue, "epic_key", None) or "").strip()
+            if ep_key:
+                if ep_key not in epic_nodes:
+                    epic_nodes[ep_key] = {
+                        "issue_key": ep_key,
+                        "summary": (getattr(issue, "epic_summary", None) or ep_key)[:500],
+                        "project_id": project_id_str,
+                    }
+                epic_edges.append({"issue_id": iid, "epic_key": ep_key, "project_id": project_id_str})
+
+        if sprint_nodes:
+            await self._run_batched(
+                """
+                UNWIND $rows AS row
+                MERGE (s:Sprint {name: row.name, project_id: row.project_id})
+                SET s.updated_at = datetime()
+                WITH s, row
+                MATCH (p:Project {id: row.project_id})
+                MERGE (s)-[:BELONGS_TO]->(p)
+                """,
+                list(sprint_nodes.values()),
+            )
+            await self._run_batched(
+                """
+                UNWIND $rows AS row
+                MATCH (i:Issue {id: row.issue_id})
+                MATCH (s:Sprint {name: row.sprint_name, project_id: row.project_id})
+                MERGE (i)-[:IN_SPRINT]->(s)
+                """,
+                sprint_edges,
+            )
+            stats["sprints"] = len(sprint_nodes)
+            stats["relationships"] += len(sprint_nodes) + len(sprint_edges)
+
+        if epic_nodes:
+            await self._run_batched(
+                """
+                UNWIND $rows AS row
+                MERGE (e:Epic {issue_key: row.issue_key, project_id: row.project_id})
+                SET e.summary = row.summary, e.updated_at = datetime()
+                WITH e, row
+                MATCH (p:Project {id: row.project_id})
+                MERGE (e)-[:BELONGS_TO]->(p)
+                """,
+                list(epic_nodes.values()),
+            )
+            await self._run_batched(
+                """
+                UNWIND $rows AS row
+                MATCH (i:Issue {id: row.issue_id})
+                MATCH (e:Epic {issue_key: row.epic_key, project_id: row.project_id})
+                MERGE (i)-[:PART_OF]->(e)
+                """,
+                epic_edges,
+            )
+            stats["epics"] = len(epic_nodes)
+            stats["relationships"] += len(epic_nodes) + len(epic_edges)
+
         stats["issues"] = len(issues)
         stats["relationships"] += len(issues)
         if progress_callback:
@@ -230,7 +347,7 @@ class GraphConstructionService:
                 stats["relationships"] += 2
                 issue_edges.extend(
                     self._issue_reference_edges(
-                        commit.message,
+                        f"{commit.message}\n{getattr(commit, 'branch', None) or ''}",
                         commit.sha,
                         project_id_str,
                         issue_lookup,
@@ -409,10 +526,11 @@ class GraphConstructionService:
                 )
                 issue_edges.extend(
                     self._issue_reference_edges(
-                        f"{pr.title}\n{pr.body or ''}",
+                        f"{pr.title}\n{pr.body or ''}\n{pr.head_branch or ''}",
                         pr.number,
                         project_id_str,
                         issue_lookup,
+                        exclude_hash_num=pr.number,
                     )
                 )
                 stats["pull_requests"] += 1
@@ -554,6 +672,78 @@ class GraphConstructionService:
         if progress_callback and not prs:
             await progress_callback(89, "pull_requests", "No pull requests to process")
 
+        # 3b. Link Issues to Developer assignees & reporters (unifying Jira + GitHub people)
+        known_devs_by_key: dict[str, str] = {}
+        for c in commits:
+            em = (getattr(c, "author_email", None) or "").strip()
+            nm = (getattr(c, "author_name", None) or "").strip()
+            lg = (getattr(c, "author_login", None) or "").strip()
+            if em:
+                known_devs_by_key[em.lower()] = em
+                if nm:
+                    known_devs_by_key[nm.lower()] = em
+                if lg:
+                    known_devs_by_key[lg.lower()] = em
+        for pr in prs:
+            pr_au = (getattr(pr, "author", None) or "").strip()
+            if pr_au and pr_au.lower() not in known_devs_by_key:
+                known_devs_by_key[pr_au.lower()] = f"{pr_au}@github.local"
+
+        issue_dev_nodes: dict[str, dict[str, str]] = {}
+        assigned_edges: list[dict[str, str]] = []
+        reported_edges: list[dict[str, str]] = []
+        for issue in issues:
+            iid = f"{project_id_str}:{issue.source}:{issue.external_id}"
+            for field_name, target_edges in (("assignee", assigned_edges), ("reporter", reported_edges)):
+                person_val = (getattr(issue, field_name, None) or "").strip()
+                if not person_val:
+                    continue
+                email_match = known_devs_by_key.get(person_val.lower())
+                if not email_match:
+                    slug = re.sub(r"[^a-z0-9]+", ".", person_val.lower()).strip(".") or "user"
+                    email_match = f"tracker.{slug}@jira.local"
+                    known_devs_by_key[person_val.lower()] = email_match
+                    if email_match not in developers_seen:
+                        developers_seen.add(email_match)
+                        issue_dev_nodes[email_match] = {"email": email_match, "name": person_val}
+                        stats["developers"] += 1
+                target_edges.append({"email": email_match, "issue_id": iid})
+
+        if issue_dev_nodes:
+            await self._run_batched(
+                """
+                UNWIND $rows AS row
+                MERGE (d:Developer {email: row.email})
+                SET d.name = row.name, d.updated_at = datetime()
+                WITH d, row
+                MATCH (p:Project {id: $project_id})
+                MERGE (d)-[:BELONGS_TO]->(p)
+                """.replace("$project_id", f"'{project_id_str}'"),
+                list(issue_dev_nodes.values()),
+            )
+        if assigned_edges:
+            await self._run_batched(
+                """
+                UNWIND $rows AS row
+                MATCH (d:Developer {email: row.email})
+                MATCH (i:Issue {id: row.issue_id})
+                MERGE (d)-[:ASSIGNED_TO]->(i)
+                """,
+                assigned_edges,
+            )
+            stats["relationships"] += len(assigned_edges)
+        if reported_edges:
+            await self._run_batched(
+                """
+                UNWIND $rows AS row
+                MATCH (d:Developer {email: row.email})
+                MATCH (i:Issue {id: row.issue_id})
+                MERGE (d)-[:REPORTED]->(i)
+                """,
+                reported_edges,
+            )
+            stats["relationships"] += len(reported_edges)
+
         # 4. Create collaboration & co-change coupling edges for multi-hop graph analysis
         if progress_callback:
             await progress_callback(90, "collaboration", "Building collaboration & file coupling links")
@@ -572,10 +762,13 @@ class GraphConstructionService:
         entity_id: str | int,
         project_id: str,
         issue_lookup: dict[str, Issue],
+        *,
+        exclude_hash_num: int | None = None,
     ) -> list[dict[str, Any]]:
         references = {
             match.group(0).casefold()
             for match in ISSUE_REFERENCE_PATTERN.finditer(text)
+            if not (exclude_hash_num is not None and match.group(0) == f"#{exclude_hash_num}")
         }
         rows = []
         for reference in references:
@@ -714,6 +907,8 @@ class GraphConstructionService:
             "CREATE INDEX file_project_path_idx IF NOT EXISTS FOR (f:File) ON (f.project_id, f.path)",
             "CREATE INDEX pr_project_num_idx IF NOT EXISTS FOR (pr:PullRequest) ON (pr.project_id, pr.number)",
             "CREATE INDEX issue_project_key_idx IF NOT EXISTS FOR (i:Issue) ON (i.project_id, i.issue_key)",
+            "CREATE INDEX sprint_project_idx IF NOT EXISTS FOR (s:Sprint) ON (s.project_id, s.name)",
+            "CREATE INDEX epic_project_idx IF NOT EXISTS FOR (e:Epic) ON (e.project_id, e.issue_key)",
             "CREATE INDEX dev_email_idx IF NOT EXISTS FOR (d:Developer) ON (d.email)",
         ]
         for q in index_queries:
@@ -723,14 +918,18 @@ class GraphConstructionService:
                 pass
 
     async def _create_cochange_edges(self, project_id: str) -> None:
-        """Link files frequently modified together in the same commit."""
+        """Link files frequently modified together in focused commits (skip mega-formatter commits)."""
         try:
             await run_query(
                 """
-                MATCH (f1:File)<-[:MODIFIED]-(c:Commit)-[:MODIFIED]->(f2:File)
+                MATCH (c:Commit {project_id: $project_id})
+                WHERE COUNT { (c)-[:MODIFIED]->() } <= 30
+                MATCH (f1:File)<-[:MODIFIED]-(c)-[:MODIFIED]->(f2:File)
                 WHERE f1.project_id = $project_id AND f2.project_id = $project_id AND f1.path < f2.path
                 WITH f1, f2, count(DISTINCT c) AS shared_commits
                 WHERE shared_commits >= 2
+                ORDER BY shared_commits DESC
+                LIMIT 1500
                 MERGE (f1)-[r:CO_CHANGED]-(f2)
                 SET r.weight = shared_commits, r.updated_at = datetime()
                 """,

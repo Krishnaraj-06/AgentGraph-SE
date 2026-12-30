@@ -44,6 +44,7 @@ from app.graph.timeline import (
     maybe_refine_theme_labels_with_ai,
 )
 from app.graph.service import GraphConstructionService
+from app.graph.verification import verify_project_from_db
 from app.api.deps import get_workspace_member
 
 router = APIRouter(prefix="/workspaces/{workspace_slug}/graph", tags=["graph"])
@@ -105,6 +106,9 @@ async def _run_graph_build_job(
                 job.stats = json.dumps(stats)
                 job.finished_at = datetime.now(timezone.utc)
                 await finish_db.commit()
+        from app.agents.project_intelligence import invalidate_project_intelligence_cache
+
+        invalidate_project_intelligence_cache(project_id)
     except Exception as exc:
         logger.exception("Graph build job %s failed", job_id)
         async with AsyncSessionLocal() as failure_db:
@@ -475,6 +479,9 @@ async def resolve_project_identity_match(
             )
         )
         await db.flush()
+        from app.agents.project_intelligence import invalidate_project_intelligence_cache
+
+        invalidate_project_intelligence_cache(project.id)
         return {"status": "undone", "source_key": key_a, "target_key": key_b}
 
     status_value = "confirmed" if body.action == "confirm" else "dismissed"
@@ -499,6 +506,9 @@ async def resolve_project_identity_match(
             )
         )
     await db.flush()
+    from app.agents.project_intelligence import invalidate_project_intelligence_cache
+
+    invalidate_project_intelligence_cache(project.id)
     return {"status": status_value, "source_key": key_a, "target_key": key_b}
 
 
@@ -714,6 +724,9 @@ async def backfill_project_timeline_files(
             )
         )
         await db.flush()
+        from app.agents.project_intelligence import invalidate_project_intelligence_cache
+
+        invalidate_project_intelligence_cache(project.id)
 
     return result
 
@@ -1245,6 +1258,9 @@ async def resolve_project_next_step(
             )
         )
         await db.flush()
+        from app.agents.project_intelligence import invalidate_project_intelligence_cache
+
+        invalidate_project_intelligence_cache(project.id)
         return {"status": "undone", "suggestion_id": body.suggestion_id}
 
     status_value = "done" if body.action == "done" else "dismissed"
@@ -1272,6 +1288,9 @@ async def resolve_project_next_step(
             )
         )
     await db.flush()
+    from app.agents.project_intelligence import invalidate_project_intelligence_cache
+
+    invalidate_project_intelligence_cache(project.id)
     return {
         "status": status_value,
         "suggestion_id": body.suggestion_id,
@@ -1283,6 +1302,9 @@ async def resolve_project_next_step(
 async def get_project_explorer(
     workspace_slug: str,
     project_id: str,
+    focus_id: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    full: bool = Query(default=False),
     db: AsyncSession = Depends(get_db),
     member_info: tuple = Depends(get_workspace_member),
 ):
@@ -1350,10 +1372,10 @@ async def get_project_explorer(
         except Exception:
             cached_labels = None
 
-    # Fetch real PR reviewers only for PRs with recorded reviews when a GitHub token is connected
+    # Fetch real PR reviewers only on initial load for PRs with recorded reviews
     pr_reviewers: dict[int, list[dict[str, str]]] = {}
     reviewed_prs = [pr for pr in prs if int(getattr(pr, "review_count", 0) or 0) > 0]
-    if reviewed_prs and project.github_repo_full_name:
+    if reviewed_prs and project.github_repo_full_name and not focus_id and not q:
         integration = (
             await db.execute(
                 select(Integration).where(
@@ -1405,7 +1427,31 @@ async def get_project_explorer(
         cached_theme_labels=cached_labels,
         pr_reviewers=pr_reviewers or None,
         now=datetime.now(timezone.utc),
+        compact_if_large=not full,
+        focus_id=focus_id,
+        search_query=q,
     )
+
+
+@router.get("/{project_id}/verify")
+async def verify_project_accuracy_endpoint(
+    workspace_slug: str,
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    member_info: tuple = Depends(get_workspace_member),
+):
+    """Audit Postgres/Neo4j/Explorer parity and run ground-truth oracle accuracy checks for Copilot."""
+    workspace, _ = member_info
+    result = await db.execute(
+        select(Project).where(
+            Project.id == project_id,
+            Project.workspace_id == workspace.id,
+        )
+    )
+    project = result.scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return await verify_project_from_db(db, project)
 
 
 @router.get("/{project_id}")

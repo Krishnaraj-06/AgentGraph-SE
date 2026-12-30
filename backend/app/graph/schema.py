@@ -14,6 +14,8 @@ class NodeLabel(StrEnum):
     PROJECT = "Project"
     BRANCH = "Branch"
     ISSUE = "Issue"
+    SPRINT = "Sprint"
+    EPIC = "Epic"
 
 
 class RelationType(StrEnum):
@@ -30,6 +32,10 @@ class RelationType(StrEnum):
     CHANGED_IN = "CHANGED_IN"
     WORKED_WITH = "WORKED_WITH"  # Developer collaboration
     REFERENCES = "REFERENCES"
+    ASSIGNED_TO = "ASSIGNED_TO"
+    REPORTED = "REPORTED"
+    IN_SPRINT = "IN_SPRINT"
+    PART_OF = "PART_OF"
 
 
 # Cypher query templates

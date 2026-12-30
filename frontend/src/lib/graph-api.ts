@@ -390,7 +390,18 @@ export interface ProjectExplorerResponse {
   default_branch: string;
   min_date: string | null;
   max_date: string | null;
+  truncated?: boolean;
+  mode?: "full" | "compact" | "focus" | "search";
   counts: {
+    person: number;
+    theme: number;
+    pr: number;
+    commit: number;
+    issue: number;
+    file: number;
+    edges: number;
+  };
+  loaded_counts?: {
     person: number;
     theme: number;
     pr: number;
@@ -406,6 +417,44 @@ export interface ProjectExplorerResponse {
   uncertain_identity_matches?: UncertainIdentityMatch[];
   nodes: ExplorerNode[];
   edges: ExplorerEdge[];
+}
+
+export interface VerificationParityCheck {
+  check: string;
+  expected: string | number;
+  actual: string | number;
+  status: "pass" | "fail" | "skipped";
+  detail: string;
+}
+
+export interface VerificationOracleCheck {
+  category: string;
+  question: string;
+  expected: string;
+  actual_badge: string | null;
+  actual_summary: string;
+  proofs_count: number;
+  status: "pass" | "fail";
+}
+
+export interface ProjectVerificationReport {
+  project_id: string;
+  project_name: string;
+  overall_status: "verified" | "attention";
+  summary: {
+    parity_passed: number;
+    parity_total: number;
+    parity_skipped: number;
+    oracle_passed: number;
+    oracle_total: number;
+    accuracy_pct: number;
+    hallucination_rate: string;
+    jira_issues_count: number;
+    github_issues_count: number;
+    duration_ms?: number;
+  };
+  parity_checks: VerificationParityCheck[];
+  oracle_qa_checks: VerificationOracleCheck[];
 }
 
 export const graphApi = {
@@ -504,10 +553,16 @@ export const graphApi = {
 
   async getProjectExplorer(
     workspaceSlug: string,
-    projectId: string
+    projectId: string,
+    opts?: { focusId?: string; q?: string; full?: boolean }
   ): Promise<ProjectExplorerResponse> {
+    const params: Record<string, string | boolean> = {};
+    if (opts?.focusId) params.focus_id = opts.focusId;
+    if (opts?.q) params.q = opts.q;
+    if (opts?.full) params.full = true;
     const { data } = await api.get<ProjectExplorerResponse>(
-      `/api/v1/workspaces/${workspaceSlug}/graph/${projectId}/explorer`
+      `/api/v1/workspaces/${workspaceSlug}/graph/${projectId}/explorer`,
+      { params: Object.keys(params).length ? params : undefined, timeout: 60_000 }
     );
     return data;
   },
@@ -538,6 +593,17 @@ export const graphApi = {
   async rebuildGraph(workspaceSlug: string, projectId: string): Promise<GraphBuildResponse> {
     const { data } = await api.post(
       `/api/v1/workspaces/${workspaceSlug}/graph/rebuild/${projectId}`
+    );
+    return data;
+  },
+
+  async verifyProject(
+    workspaceSlug: string,
+    projectId: string
+  ): Promise<ProjectVerificationReport> {
+    const { data } = await api.get<ProjectVerificationReport>(
+      `/api/v1/workspaces/${workspaceSlug}/graph/${projectId}/verify`,
+      { timeout: 60_000 }
     );
     return data;
   },

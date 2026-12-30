@@ -156,6 +156,59 @@ class OllamaProvider(BaseLLMProvider):
 
 
 # ---------------------------------------------------------------------------
+# Google Gemini provider (pure httpx REST — zero extra SDK required)
+# ---------------------------------------------------------------------------
+
+class GeminiProvider(BaseLLMProvider):
+    def __init__(self):
+        import httpx
+
+        self._api_key = settings.GEMINI_API_KEY
+        self._model = settings.GEMINI_MODEL
+        self._http = httpx.AsyncClient(
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            timeout=60.0,
+        )
+
+    async def complete(
+        self,
+        messages: list[LLMMessage],
+        temperature: float = 0.2,
+        max_tokens: int = 2048,
+        **kwargs,
+    ) -> LLMResponse:
+        system_parts = [m.content for m in messages if m.role == "system" and m.content]
+        contents = [
+            {
+                "role": "model" if m.role == "assistant" else "user",
+                "parts": [{"text": m.content}],
+            }
+            for m in messages
+            if m.role != "system" and m.content
+        ]
+        payload: dict = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": temperature,
+                "maxOutputTokens": max_tokens,
+            },
+        }
+        if system_parts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+        r = await self._http.post(
+            f"/models/{self._model}:generateContent",
+            params={"key": self._api_key},
+            json=payload,
+        )
+        r.raise_for_status()
+        data = r.json()
+        candidates = data.get("candidates") or []
+        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        text = "".join(str(p.get("text") or "") for p in parts)
+        return LLMResponse(content=text, model=self._model)
+
+
+# ---------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------
 
@@ -166,6 +219,8 @@ def get_llm_provider() -> BaseLLMProvider:
         return OpenAIProvider()
     if provider == "anthropic":
         return AnthropicProvider()
+    if provider == "gemini":
+        return GeminiProvider()
     if provider == "ollama":
         return OllamaProvider()
     raise ValueError(f"Unsupported LLM provider: {provider}")

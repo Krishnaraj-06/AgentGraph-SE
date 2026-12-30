@@ -38,6 +38,15 @@ class SyncStatusResponse(BaseModel):
     issue_count: int
 
 
+class PublicPresetRepo(BaseModel):
+    name: str
+    full_name: str
+    stack: str
+    description: str
+    jira_site_url: str | None = None
+    jira_project_key: str | None = None
+
+
 class SyncTriggerResponse(BaseModel):
     project_id: uuid.UUID
     commits_ingested: int
@@ -45,3 +54,20 @@ class SyncTriggerResponse(BaseModel):
     issues_ingested: int
     skipped_commits: int
     synced_at: datetime
+    sync_mode: str = "workspace_token"
+
+
+class SyncJobResponse(BaseModel):
+    job_id: str
+    project_id: str
+    status: str
+    progress: int
+    stage: str
+    message: str
+    error: str | None = None
+    summary: dict | None = None
+    sync_mode: str = "workspace_token"
+    auto_build_graph: bool = False
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None

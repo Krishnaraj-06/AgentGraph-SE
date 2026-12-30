@@ -9,7 +9,12 @@ export const projectsApi = {
 
   create: async (
     workspaceSlug: string,
-    data: { name: string; description?: string; github_repo_full_name?: string }
+    data: {
+      name: string;
+      description?: string;
+      github_repo_full_name?: string;
+      jira_project_key?: string;
+    }
   ): Promise<Project> => {
     const res = await api.post(`/api/v1/workspaces/${workspaceSlug}/projects`, data);
     return res.data;

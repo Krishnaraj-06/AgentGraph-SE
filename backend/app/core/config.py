@@ -63,11 +63,13 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379"
 
     # LLM — primary provider
-    LLM_PROVIDER: Literal["openai", "anthropic", "bedrock", "ollama"] = "openai"
+    LLM_PROVIDER: Literal["openai", "anthropic", "gemini", "bedrock", "ollama"] = "openai"
     OPENAI_API_KEY: str = ""
     OPENAI_MODEL: str = "gpt-4o"
     ANTHROPIC_API_KEY: str = ""
     ANTHROPIC_MODEL: str = "claude-3-5-sonnet-20241022"
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-2.5-flash"
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     OLLAMA_MODEL: str = "llama3.1"
     AWS_BEDROCK_REGION: str = "us-east-1"
@@ -77,7 +79,8 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = "text-embedding-3-small"
     EMBEDDING_DIMENSION: int = 1536
 
-    # GitHub OAuth
+    # GitHub OAuth & optional default public API token
+    GITHUB_TOKEN: str = ""
     GITHUB_CLIENT_ID: str = ""
     GITHUB_CLIENT_SECRET: str = ""
     GITHUB_REDIRECT_URI: str = "http://localhost:3000/auth/github/callback"

@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
 from sqlalchemy import select, update
@@ -31,9 +32,9 @@ class GitHubIngestionService:
         commits: list[dict],
         *,
         reserve_quota: int = RATE_LIMIT_RESERVE_DEFAULT,
-        batch_size: int = 25,
+        batch_size: int = 30,
     ) -> list[dict]:
-        semaphore = asyncio.Semaphore(6)
+        semaphore = asyncio.Semaphore(10)
         rate_limited = False
 
         async def fetch(sha: str) -> dict:
@@ -88,17 +89,21 @@ class GitHubIngestionService:
             all_details.extend(batch_results)
 
             if idx + batch_size < len(commits) and not rate_limited:
-                await asyncio.sleep(0.15)
+                rem_after = getattr(client, "rate_limit_remaining", None)
+                if isinstance(rem_after, int) and rem_after < reserve_quota + 40:
+                    await asyncio.sleep(0.1)
 
         return all_details
 
     async def backfill_missing_commit_files(
         self,
         project: Project,
-        token: str,
+        token: str | None = None,
         *,
         reserve_quota: int = RATE_LIMIT_RESERVE_DEFAULT,
         batch_size: int = 25,
+        max_commits: int | None = None,
+        max_prs: int | None = None,
     ) -> dict:
         """
         Fetch changed_files for commits where changed_files IS NULL and commit_shas
@@ -142,6 +147,13 @@ class GitHubIngestionService:
             }
 
         client = GitHubClient(token)
+        if not getattr(client, "authenticated", bool((token or "").strip())):
+            reserve_quota = min(reserve_quota, 5)
+            unique_shas = unique_shas[:25]
+        if max_commits is not None and max_commits >= 0:
+            unique_shas = unique_shas[:max_commits]
+        if max_prs is not None and max_prs >= 0:
+            missing_prs = missing_prs[:max_prs]
         commits_updated = 0
         prs_updated = 0
         stopped_for_rate_limit = False
@@ -215,28 +227,75 @@ class GitHubIngestionService:
         finally:
             await client.close()
 
-    async def ingest(self, project: Project, token: str) -> dict:
+    async def ingest(
+        self,
+        project: Project,
+        token: str | None = None,
+        *,
+        progress_callback: Callable[[int, str, str], Awaitable[None]] | None = None,
+    ) -> dict:
         """
-        Full ingestion for a project's linked GitHub repo.
-        Returns a summary of what was ingested.
+        Fast concurrent ingestion for a project's linked GitHub repo.
+        Supports workspace PATs (with GraphQL PR+review batching) and public fallback.
         """
         repo_full_name = project.github_repo_full_name
         if not repo_full_name:
             raise ValueError("Project has no GitHub repo linked")
 
         client = GitHubClient(token)
+        is_authenticated = bool(getattr(client, "authenticated", bool((token or "").strip())))
+        effective_reserve = RATE_LIMIT_RESERVE_DEFAULT if is_authenticated else 5
         summary = {"commits": 0, "pull_requests": 0, "issues": 0, "skipped_commits": 0}
 
         try:
+            if progress_callback:
+                await progress_callback(8, "fetching", f"Fetching {repo_full_name} metadata, commits, PRs & issues in parallel")
+
             default_branch = project.default_branch
-            repo_meta: dict = {}
-            if hasattr(client, "get_repo"):
-                try:
-                    repo_meta = await client.get_repo(repo_full_name) or {}
-                    if repo_meta.get("default_branch"):
-                        default_branch = repo_meta["default_branch"]
-                except Exception:
-                    logger.warning("Could not fetch repo metadata for %s", repo_full_name)
+            since = project.synced_at  # incremental sync
+
+            async def _fetch_repo_meta() -> dict:
+                if hasattr(client, "get_repo"):
+                    try:
+                        return await client.get_repo(repo_full_name) or {}
+                    except Exception:
+                        logger.warning("Could not fetch repo metadata for %s", repo_full_name)
+                return {}
+
+            async def _fetch_langs() -> dict:
+                if hasattr(client, "get_repo_languages"):
+                    try:
+                        return await client.get_repo_languages(repo_full_name) or {}
+                    except Exception:
+                        pass
+                return {}
+
+            async def _fetch_readme() -> str | None:
+                if hasattr(client, "get_repo_readme"):
+                    try:
+                        return await client.get_repo_readme(repo_full_name)
+                    except Exception:
+                        pass
+                return None
+
+            async def _fetch_prs() -> list[dict]:
+                if hasattr(client, "get_pull_requests_graphql") and is_authenticated:
+                    gql_prs = await client.get_pull_requests_graphql(repo_full_name)
+                    if gql_prs is not None:
+                        return gql_prs
+                return await client.get_pull_requests(repo_full_name, state="all")
+
+            repo_meta, langs, readme_text, raw_commits, raw_prs, raw_issues = await asyncio.gather(
+                _fetch_repo_meta(),
+                _fetch_langs(),
+                _fetch_readme(),
+                client.get_commits(repo_full_name, branch=default_branch or "HEAD", since=since),
+                _fetch_prs(),
+                client.get_issues(repo_full_name, state="all"),
+            )
+
+            if repo_meta.get("default_branch"):
+                default_branch = repo_meta["default_branch"]
 
             # Enrich Project.description with real GitHub description, languages, topics, and README excerpt
             desc_parts: list[str] = []
@@ -244,31 +303,29 @@ class GitHubIngestionService:
                 desc_parts.append(str(repo_meta["description"]).strip())
             if repo_meta.get("topics") and isinstance(repo_meta["topics"], list):
                 desc_parts.append("Topics: " + ", ".join(str(t) for t in repo_meta["topics"][:10]))
-            if hasattr(client, "get_repo_languages"):
-                try:
-                    langs = await client.get_repo_languages(repo_full_name)
-                    if langs:
-                        top_langs = sorted(langs.items(), key=lambda x: -x[1])[:6]
-                        desc_parts.append("Languages: " + ", ".join(k for k, _ in top_langs))
-                except Exception:
-                    pass
-            if hasattr(client, "get_repo_readme"):
-                try:
-                    readme_text = await client.get_repo_readme(repo_full_name)
-                    if readme_text:
-                        desc_parts.append("README: " + readme_text[:1800])
-                except Exception:
-                    pass
+            if langs:
+                top_langs = sorted(langs.items(), key=lambda x: -x[1])[:6]
+                desc_parts.append("Languages: " + ", ".join(k for k, _ in top_langs))
+            if readme_text:
+                import re as _re
+
+                clean_readme = _re.sub(r"<!--.*?(?:-->|$)", " ", readme_text, flags=_re.DOTALL)
+                clean_readme = _re.sub(r"<[^>]+>", " ", clean_readme)
+                clean_readme = _re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", clean_readme)
+                clean_readme = _re.sub(r"\s+", " ", clean_readme).strip()
+                if clean_readme:
+                    desc_parts.append("README: " + clean_readme[:1800])
             enriched_description = " | ".join(p for p in desc_parts if p)[:4000] if desc_parts else None
+
+            if progress_callback:
+                await progress_callback(
+                    45,
+                    "commits",
+                    f"Processing {len(raw_commits)} commits, {len(raw_prs)} PRs & {len(raw_issues)} issues",
+                )
 
             # ── Commits ────────────────────────────────────────────────────
             logger.info("Ingesting commits for %s", repo_full_name)
-            since = project.synced_at  # incremental sync
-            raw_commits = await client.get_commits(
-                repo_full_name,
-                branch=default_branch or "HEAD",
-                since=since,
-            )
 
             existing_shas = set()
             if raw_commits:
@@ -302,15 +359,18 @@ class GitHubIngestionService:
                         .values(author_login=gh_login)
                     )
 
-            # Fetch details in rate-limit-aware batches without truncating older commits.
+            # Fetch details in rate-limit-aware parallel batches (GraphQL or fast REST handles PRs separately).
+            detail_cap = 60 if is_authenticated else 15
+            detail_targets = new_commits[:detail_cap]
             details = await self._get_commit_details(
                 client,
                 repo_full_name,
-                new_commits,
+                detail_targets,
+                reserve_quota=effective_reserve,
             )
             details_by_sha = {
                 commit["sha"]: detail
-                for commit, detail in zip(new_commits, details)
+                for commit, detail in zip(detail_targets, details)
             }
 
             for rc in new_commits:
@@ -346,9 +406,11 @@ class GitHubIngestionService:
                 self._db.add(commit)
                 summary["commits"] += 1
 
+            if progress_callback:
+                await progress_callback(70, "pull_requests", f"Saving {len(raw_prs)} pull requests & review links")
+
             # ── Pull Requests ───────────────────────────────────────────────
             logger.info("Ingesting PRs for %s", repo_full_name)
-            raw_prs = await client.get_pull_requests(repo_full_name, state="all")
 
             existing_pr_numbers: set[int] = set()
             if raw_prs:
@@ -357,11 +419,16 @@ class GitHubIngestionService:
                 )
                 existing_pr_numbers = {r[0] for r in result.fetchall()}
 
+            pr_detail_limit = 40 if is_authenticated else 10
+            new_pr_idx = 0
             for rp in raw_prs:
                 number = rp["number"]
                 state = rp.get("state", "open")
                 if rp.get("merged_at"):
                     state = "merged"
+
+                gql_reviews = rp.get("_graphql_reviews_count")
+                gql_shas = rp.get("_graphql_commit_shas")
 
                 if number in existing_pr_numbers:
                     # Update state, merge SHA, and review count for existing PRs
@@ -372,12 +439,19 @@ class GitHubIngestionService:
                     }
                     if rp.get("merge_commit_sha"):
                         update_vals["merge_commit_sha"] = rp.get("merge_commit_sha")
-                    if hasattr(client, "get_pr_reviews"):
-                        try:
-                            refreshed_reviews = await client.get_pr_reviews(repo_full_name, number)
-                            update_vals["review_count"] = len(refreshed_reviews)
-                        except Exception:
-                            pass
+                    if gql_reviews is not None:
+                        update_vals["review_count"] = int(gql_reviews)
+                    elif new_pr_idx < pr_detail_limit and hasattr(client, "get_pr_reviews"):
+                        remaining_now = getattr(client, "rate_limit_remaining", None)
+                        if remaining_now is None or remaining_now > effective_reserve + 5:
+                            try:
+                                refreshed_reviews = await client.get_pr_reviews(repo_full_name, number)
+                                update_vals["review_count"] = len(refreshed_reviews)
+                            except Exception:
+                                pass
+                    if gql_shas is not None:
+                        update_vals["commit_shas"] = json.dumps(gql_shas)
+                    new_pr_idx += 1
                     await self._db.execute(
                         update(PullRequest)
                         .where(PullRequest.project_id == project.id, PullRequest.number == number)
@@ -385,19 +459,38 @@ class GitHubIngestionService:
                     )
                     continue
 
-                reviews = []
-                try:
-                    reviews = await client.get_pr_reviews(repo_full_name, number)
-                except Exception:
-                    pass
+                if gql_reviews is not None:
+                    review_count = int(gql_reviews)
+                else:
+                    reviews = []
+                    remaining_now = getattr(client, "rate_limit_remaining", None)
+                    fetch_pr_extra = (
+                        new_pr_idx < pr_detail_limit
+                        and (is_authenticated or (remaining_now is None or remaining_now > effective_reserve + 8))
+                    )
+                    if fetch_pr_extra:
+                        try:
+                            reviews = await client.get_pr_reviews(repo_full_name, number)
+                        except Exception:
+                            pass
+                    review_count = len(reviews)
 
-                pr_commit_shas: list[str] | None = None
-                if hasattr(client, "get_pr_commits"):
-                    try:
-                        raw_pr_commits = await client.get_pr_commits(repo_full_name, number)
-                        pr_commit_shas = [c["sha"] for c in raw_pr_commits if c.get("sha")]
-                    except Exception:
-                        pr_commit_shas = None
+                if gql_shas is not None:
+                    pr_commit_shas: list[str] | None = list(gql_shas)
+                else:
+                    pr_commit_shas = None
+                    remaining_now = getattr(client, "rate_limit_remaining", None)
+                    fetch_pr_extra = (
+                        new_pr_idx < pr_detail_limit
+                        and (is_authenticated or (remaining_now is None or remaining_now > effective_reserve + 8))
+                    )
+                    if fetch_pr_extra and hasattr(client, "get_pr_commits"):
+                        try:
+                            raw_pr_commits = await client.get_pr_commits(repo_full_name, number)
+                            pr_commit_shas = [c["sha"] for c in raw_pr_commits if c.get("sha")]
+                        except Exception:
+                            pr_commit_shas = None
+                new_pr_idx += 1
 
                 pr = PullRequest(
                     project_id=project.id,
@@ -411,16 +504,18 @@ class GitHubIngestionService:
                     created_at=_parse_dt(rp.get("created_at")) or datetime.now(UTC),
                     updated_at=_parse_dt(rp.get("updated_at")) or datetime.now(UTC),
                     merged_at=_parse_dt(rp.get("merged_at")),
-                    review_count=len(reviews),
+                    review_count=review_count,
                     commit_shas=json.dumps(pr_commit_shas) if pr_commit_shas is not None else None,
                     merge_commit_sha=rp.get("merge_commit_sha"),
                 )
                 self._db.add(pr)
                 summary["pull_requests"] += 1
 
+            if progress_callback:
+                await progress_callback(86, "issues", f"Saving {len(raw_issues)} issues & finishing up")
+
             # ── GitHub Issues ──────────────────────────────────────────────
             logger.info("Ingesting issues for %s", repo_full_name)
-            raw_issues = await client.get_issues(repo_full_name, state="all")
             if raw_issues:
                 result = await self._db.execute(
                     select(Issue).where(

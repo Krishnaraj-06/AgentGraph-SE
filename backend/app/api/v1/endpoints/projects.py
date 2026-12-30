@@ -4,7 +4,6 @@ from sqlalchemy import select, text
 
 from app.api.deps import get_workspace_member
 from app.db.postgres import get_db
-from app.models.workspace import Workspace, WorkspaceMember
 from app.models.engineering import GraphBuildJob, Project
 from app.schemas.project import ProjectCreateRequest, ProjectResponse
 from app.graph.service import GraphConstructionService
@@ -32,7 +31,16 @@ async def create_project(
     member_info: tuple = Depends(get_workspace_member),
 ):
     workspace, _ = member_info
-    project = Project(workspace_id=workspace.id, **body.model_dump())
+    data = body.model_dump()
+    if data.get("github_repo_full_name"):
+        import re
+        repo_name = data["github_repo_full_name"].strip()
+        if "github.com/" in repo_name:
+            match = re.search(r"github\.com/([^/]+/[^/\?#]+)", repo_name)
+            if match:
+                repo_name = match.group(1)
+        data["github_repo_full_name"] = repo_name.rstrip("/").removesuffix(".git")
+    project = Project(workspace_id=workspace.id, **data)
     db.add(project)
     await db.flush()
     return project

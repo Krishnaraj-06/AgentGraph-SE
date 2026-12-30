@@ -46,3 +46,35 @@ def test_settings_database_urls():
     )
     assert cfg.DATABASE_URL == "postgresql+asyncpg://ag:pw@db:5432/agentgraph"
     assert cfg.DATABASE_URL_SYNC == "postgresql+psycopg2://ag:pw@db:5432/agentgraph"
+
+
+@pytest.mark.asyncio
+async def test_missing_bearer_returns_401_and_refresh_issues_tokens():
+    import uuid
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from fastapi import HTTPException
+    from app.api.deps import get_current_user
+    from app.api.v1.endpoints.auth import refresh_session
+    from app.schemas.auth import RefreshTokenRequest
+
+    with pytest.raises(HTTPException) as exc_info:
+        await get_current_user(credentials=None, db=AsyncMock())
+    assert exc_info.value.status_code == 401
+
+    uid = uuid.uuid4()
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        return_value=SimpleNamespace(
+            scalar_one_or_none=lambda: SimpleNamespace(id=uid, is_active=True)
+        )
+    )
+    tok = create_refresh_token(str(uid))
+    res = await refresh_session(RefreshTokenRequest(refresh_token=tok), db=db)
+    assert decode_token(res.access_token)["type"] == "access"
+    assert decode_token(res.refresh_token)["type"] == "refresh"
+
+    wrong_type = create_access_token(str(uid))
+    with pytest.raises(HTTPException) as bad_exc:
+        await refresh_session(RefreshTokenRequest(refresh_token=wrong_type), db=db)
+    assert bad_exc.value.status_code == 401

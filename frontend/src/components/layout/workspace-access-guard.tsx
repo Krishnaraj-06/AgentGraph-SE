@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import Cookies from "js-cookie";
 import { Alert } from "@/components/ui/alert";
 import { authApi } from "@/lib/auth-api";
 import { useAuthStore } from "@/lib/store";
@@ -16,10 +17,10 @@ export function WorkspaceAccessGuard({
   workspaceSlug,
 }: WorkspaceAccessGuardProps) {
   const router = useRouter();
-  const { workspace, verifiedWorkspaceSlugs, addVerifiedWorkspace, setWorkspace } =
+  const { workspace, verifiedWorkspaceSlugs, addVerifiedWorkspace, setWorkspace, clear } =
     useAuthStore();
 
-  // Instant check: If workspace is already verified in store, authorize immediately
+  // Instant check: only trust cached workspace if session cookies exist too
   const isInitiallyAuthorized =
     workspace?.slug === workspaceSlug ||
     verifiedWorkspaceSlugs.includes(workspaceSlug);
@@ -28,7 +29,15 @@ export function WorkspaceAccessGuard({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    // If already verified, do not block or show spinner
+    const hasSessionToken = Boolean(Cookies.get("access_token") || Cookies.get("refresh_token"));
+    if (!hasSessionToken) {
+      setAuthorized(false);
+      clear();
+      router.replace("/login");
+      return;
+    }
+
+    // If already verified and cookies exist, authorize immediately
     if (isInitiallyAuthorized) {
       setAuthorized(true);
       return;
@@ -77,6 +86,7 @@ export function WorkspaceAccessGuard({
     isInitiallyAuthorized,
     addVerifiedWorkspace,
     setWorkspace,
+    clear,
   ]);
 
   if (authorized) return children;

@@ -52,8 +52,13 @@ export function GitHubConnectCard({ workspaceSlug }: GitHubConnectCardProps) {
       setShowRepos(true);
       setToken("");
     } catch (err: unknown) {
-      const msg = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
-      setError(typeof msg === "string" ? msg : "Failed to connect GitHub. Check your token.");
+      const resp = (err as { response?: { status?: number; data?: { detail?: string } } })?.response;
+      const msg = resp?.data?.detail;
+      if (resp?.status === 401 || (resp?.status === 403 && String(msg ?? "").toLowerCase().includes("not authenticated"))) {
+        setError("Your AgentGraph-SE login session expired. Redirecting to sign in again...");
+      } else {
+        setError(typeof msg === "string" ? msg : "Failed to connect GitHub. Check your token.");
+      }
     } finally {
       setLoading(false);
     }

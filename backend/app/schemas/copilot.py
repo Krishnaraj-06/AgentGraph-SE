@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Any, Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -64,6 +65,54 @@ class CopilotChatRequest(BaseModel):
     include_graph_context: bool = True
 
 
+class CopilotPendingAction(BaseModel):
+    action_type: Literal["push_commit"] = "push_commit"
+    title: str
+    description: str | None = None
+    project_id: str
+    project_name: str
+    repo_full_name: str
+    branch: str
+    base_branch: str | None = None
+    create_branch: bool = False
+    open_pr: bool = False
+    pr_title: str | None = None
+    file_path: str
+    commit_message: str
+    content: str
+    existing_sha: str | None = None
+    diff_preview: str | None = None
+    requires_pat_warning: str | None = None
+
+
+class CopilotExecuteActionRequest(BaseModel):
+    action_type: Literal["push_commit"] = "push_commit"
+    project_id: str
+    branch: str
+    base_branch: str | None = None
+    create_branch: bool = False
+    open_pr: bool = False
+    pr_title: str | None = None
+    file_path: str
+    commit_message: str
+    content: str
+    existing_sha: str | None = None
+
+
+class CopilotExecuteActionResponse(BaseModel):
+    success: bool
+    message: str
+    project_id: str
+    repo_full_name: str
+    branch: str
+    commit_sha: str | None = None
+    commit_url: str | None = None
+    file_path: str | None = None
+    file_url: str | None = None
+    pr_number: int | None = None
+    pr_url: str | None = None
+
+
 class CopilotChatResponse(BaseModel):
     answer: str
     verdict_badge: str | None = None
@@ -72,6 +121,7 @@ class CopilotChatResponse(BaseModel):
     verbal_answer: str | None = None
     key_facts: list[CopilotKeyFact] = Field(default_factory=list)
     proofs: list[CopilotProofCard] = Field(default_factory=list)
+    pending_action: CopilotPendingAction | None = None
     project_id: str | None = None
     project_name: str | None = None
     graph_available: bool = False

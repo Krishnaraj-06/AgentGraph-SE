@@ -58,6 +58,54 @@ export interface CopilotChatRequest {
   include_graph_context?: boolean;
 }
 
+export interface CopilotPendingAction {
+  action_type: "push_commit";
+  title: string;
+  description?: string | null;
+  project_id: string;
+  project_name: string;
+  repo_full_name: string;
+  branch: string;
+  base_branch?: string | null;
+  create_branch: boolean;
+  open_pr: boolean;
+  pr_title?: string | null;
+  file_path: string;
+  commit_message: string;
+  content: string;
+  existing_sha?: string | null;
+  diff_preview?: string | null;
+  requires_pat_warning?: string | null;
+}
+
+export interface CopilotExecuteActionRequest {
+  action_type: "push_commit";
+  project_id: string;
+  branch: string;
+  base_branch?: string | null;
+  create_branch: boolean;
+  open_pr: boolean;
+  pr_title?: string | null;
+  file_path: string;
+  commit_message: string;
+  content: string;
+  existing_sha?: string | null;
+}
+
+export interface CopilotExecuteActionResponse {
+  success: boolean;
+  message: string;
+  project_id: string;
+  repo_full_name: string;
+  branch: string;
+  commit_sha?: string | null;
+  commit_url?: string | null;
+  file_path?: string | null;
+  file_url?: string | null;
+  pr_number?: number | null;
+  pr_url?: string | null;
+}
+
 export interface CopilotChatResponse {
   answer: string;
   verdict_badge?: string | null;
@@ -66,6 +114,7 @@ export interface CopilotChatResponse {
   verbal_answer?: string | null;
   key_facts: CopilotKeyFact[];
   proofs: CopilotProofCard[];
+  pending_action?: CopilotPendingAction | null;
   project_id?: string | null;
   project_name?: string | null;
   graph_available: boolean;
@@ -109,6 +158,18 @@ export const copilotApi = {
   ): Promise<CopilotProjectContext[]> => {
     const res = await api.get<CopilotProjectContext[]>(
       `/api/v1/workspaces/${workspaceSlug}/copilot/context`
+    );
+    return res.data;
+  },
+
+  executeAction: async (
+    workspaceSlug: string,
+    payload: CopilotExecuteActionRequest
+  ): Promise<CopilotExecuteActionResponse> => {
+    const res = await api.post<CopilotExecuteActionResponse>(
+      `/api/v1/workspaces/${workspaceSlug}/copilot/execute-action`,
+      payload,
+      { timeout: 60_000 }
     );
     return res.data;
   },

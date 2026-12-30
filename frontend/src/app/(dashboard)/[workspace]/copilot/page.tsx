@@ -3,7 +3,7 @@
 import { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
   AlertTriangle,
@@ -19,7 +19,9 @@ import {
   ExternalLink,
   FolderGit2,
   FolderKanban,
+  GitCommit,
   HelpCircle,
+  History,
   Info,
   Lightbulb,
   MessageSquareCode,
@@ -28,6 +30,7 @@ import {
   Send,
   ShieldAlert,
   ShieldCheck,
+  Smile,
   Sparkles,
   Trash2,
   Users,
@@ -43,12 +46,16 @@ import {
   type ChatMessage,
   type CopilotChatResponse,
   type CopilotEvidence,
+  type CopilotExecuteActionRequest,
+  type CopilotExecuteActionResponse,
   type CopilotKeyFact,
+  type CopilotPendingAction,
   type CopilotProjectContext,
   type CopilotProofCard,
 } from "@/lib/copilot-api";
 import { MarkdownContent } from "@/components/copilot/markdown-content";
 import { EvidenceBar } from "@/components/copilot/evidence-pill";
+import { PendingActionCard } from "@/components/copilot/pending-action-card";
 import {
   ProofCardsGrid,
   ProofInspectorDrawer,
@@ -70,6 +77,9 @@ interface DisplayMessage {
   verbalAnswer?: string | null;
   keyFacts?: CopilotKeyFact[];
   proofs?: CopilotProofCard[];
+  pendingAction?: CopilotPendingAction | null;
+  actionStatus?: "pending" | "executed" | "dismissed";
+  actionResult?: CopilotExecuteActionResponse | null;
   projectLabel?: string;
   evidence?: CopilotEvidence[];
   suggestedFollowups?: string[];
@@ -171,8 +181,10 @@ const AVATAR_ACCENTS = [
 
 export default function CopilotPage({ params }: Props) {
   const { workspace } = use(params);
+  const queryClient = useQueryClient();
   const searchParams = useSearchParams();
   const initialProjectId = searchParams.get("project");
+  const lastInitialProjectRef = useRef<string | null>(null);
   const shouldReduceMotion = useReducedMotion();
 
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
@@ -228,7 +240,12 @@ export default function CopilotPage({ params }: Props) {
     if (projects.length === 0) return;
 
     let chosenId = "";
-    if (initialProjectId && projects.some((p) => p.id === initialProjectId)) {
+    if (
+      initialProjectId &&
+      initialProjectId !== lastInitialProjectRef.current &&
+      projects.some((p) => p.id === initialProjectId)
+    ) {
+      lastInitialProjectRef.current = initialProjectId;
       chosenId = initialProjectId;
     } else if (selectedProjectId && projects.some((p) => p.id === selectedProjectId)) {
       chosenId = selectedProjectId;
@@ -363,6 +380,9 @@ export default function CopilotPage({ params }: Props) {
         verbalAnswer: response.verbal_answer ?? null,
         keyFacts: response.key_facts ?? [],
         proofs: response.proofs ?? [],
+        pendingAction: response.pending_action ?? null,
+        actionStatus: response.pending_action ? "pending" : undefined,
+        actionResult: null,
         projectLabel: response.project_name || selectedProject?.name || "All Projects",
         evidence: response.evidence,
         suggestedFollowups: response.suggested_followups,
@@ -382,6 +402,34 @@ export default function CopilotPage({ params }: Props) {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleExecutePendingAction = async (
+    msgId: string,
+    payload: CopilotExecuteActionRequest
+  ) => {
+    const res = await copilotApi.executeAction(workspace, payload);
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === msgId
+          ? {
+              ...m,
+              actionStatus: "executed",
+              actionResult: res,
+            }
+          : m
+      )
+    );
+    void queryClient.invalidateQueries({ queryKey: ["copilot-context", workspace] });
+    void queryClient.invalidateQueries({ queryKey: ["projects", workspace] });
+    void queryClient.invalidateQueries({ queryKey: ["overview", workspace] });
+    void queryClient.invalidateQueries({ queryKey: ["graph-overview", workspace, payload.project_id] });
+  };
+
+  const handleDismissPendingAction = (msgId: string) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === msgId ? { ...m, actionStatus: "dismissed" } : m))
+    );
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -526,6 +574,32 @@ export default function CopilotPage({ params }: Props) {
         accent: "var(--theme-amber)",
         soft: "var(--theme-amber-soft)",
         icon: ShieldCheck,
+      },
+      {
+        title: "Track Live Changes",
+        hint: "Compare GitHub HEAD & inspect file diffs",
+        prompt: "Track live GitHub changes and show the latest commit diff",
+        accent: "var(--theme-teal)",
+        soft: "var(--theme-teal-soft)",
+        icon: History,
+      },
+      {
+        title: "Draft & Push Commit",
+        hint: "Generate project notes & review diff before pushing",
+        prompt: "Create docs/COPILOT_NOTES.md with a summary and push a commit",
+        accent: "var(--theme-forest)",
+        soft: "var(--theme-forest-soft)",
+        icon: GitCommit,
+      },
+      {
+        title: "Roast This Repo",
+        hint: "Honest humor backed by your actual Git history",
+        prompt: selectedProject
+          ? `Roast ${selectedProject.name}'s commit history`
+          : "Roast our workspace repos with real facts",
+        accent: "var(--theme-amber)",
+        soft: "var(--theme-amber-soft)",
+        icon: Smile,
       },
       {
         title: "What To Work On Next",
@@ -1066,6 +1140,18 @@ export default function CopilotPage({ params }: Props) {
                                     );
                                   })}
                                 </div>
+                              )}
+
+                              {msg.pendingAction && (
+                                <PendingActionCard
+                                  action={msg.pendingAction}
+                                  status={msg.actionStatus ?? "pending"}
+                                  result={msg.actionResult}
+                                  onExecute={(payload) =>
+                                    handleExecutePendingAction(msg.id, payload)
+                                  }
+                                  onDismiss={() => handleDismissPendingAction(msg.id)}
+                                />
                               )}
 
                               {hasProofCards ? (

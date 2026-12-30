@@ -2,18 +2,22 @@
 Copilot API endpoints — AI-driven Software Engineering Copilot reasoning.
 """
 
-from datetime import datetime, timezone
 import json
 import uuid
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.copilot_orchestrator import CopilotOrchestrator
 from app.api.deps import get_workspace_member
+from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db.postgres import get_db
 from app.graph.insights import resolve_contributor_identities
+from app.ingestion.github_client import GitHubClient, GitHubRateLimitError
 from app.models.engineering import (
     Commit,
     ContributorIdentityMatch,
@@ -22,9 +26,12 @@ from app.models.engineering import (
     Project,
     PullRequest,
 )
+from app.models.workspace import Integration
 from app.schemas.copilot import (
     CopilotChatRequest,
     CopilotChatResponse,
+    CopilotExecuteActionRequest,
+    CopilotExecuteActionResponse,
     CopilotProjectContext,
 )
 
@@ -58,6 +65,169 @@ async def copilot_chat(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Copilot reasoning failed: {str(exc)}",
         )
+
+
+@router.post("/execute-action", response_model=CopilotExecuteActionResponse)
+async def execute_copilot_action(
+    workspace_slug: str,
+    request: CopilotExecuteActionRequest,
+    db: AsyncSession = Depends(get_db),
+    member_info: tuple = Depends(get_workspace_member),
+):
+    """Execute a user-approved GitHub action (such as pushing a commit or opening a PR)."""
+    workspace, user = member_info
+    project = (
+        await db.execute(
+            select(Project).where(
+                Project.id == request.project_id,
+                Project.workspace_id == workspace.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    if not project.github_repo_full_name:
+        raise HTTPException(status_code=400, detail="Link a GitHub repository to this project before pushing.")
+
+    clean_path = request.file_path.strip().lstrip("/")
+    if not clean_path or ".." in clean_path.split("/"):
+        raise HTTPException(status_code=400, detail="Provide a valid repository-relative file path.")
+    commit_msg = request.commit_message.strip()
+    if not commit_msg:
+        raise HTTPException(status_code=400, detail="Commit message cannot be empty.")
+
+    integration = (
+        await db.execute(
+            select(Integration).where(
+                Integration.workspace_id == workspace.id,
+                Integration.provider == "github",
+                Integration.is_active.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    token = (integration.access_token if integration else None) or (get_settings().GITHUB_TOKEN.strip() or None)
+    if not token:
+        raise HTTPException(
+            status_code=400,
+            detail="Connect a GitHub token with repo write permissions in Workspace Settings first.",
+        )
+
+    base_branch = (request.base_branch or project.default_branch or "main").strip()
+    target_branch = (request.branch or base_branch).strip()
+
+    client = GitHubClient(token)
+    try:
+        if request.create_branch and target_branch != base_branch:
+            await client.create_branch(project.github_repo_full_name, target_branch, base_branch)
+
+        push_res = await client.create_or_update_file(
+            project.github_repo_full_name,
+            clean_path,
+            request.content,
+            commit_msg,
+            target_branch,
+            existing_sha=request.existing_sha,
+        )
+        commit_obj = (push_res or {}).get("commit") or {}
+        content_obj = (push_res or {}).get("content") or {}
+        commit_sha = str(commit_obj.get("sha") or "")
+        commit_url = commit_obj.get("html_url")
+        file_url = content_obj.get("html_url")
+
+        pr_number: int | None = None
+        pr_url: str | None = None
+        now_utc = datetime.now(UTC)
+
+        if request.open_pr and target_branch != base_branch:
+            pr_res = await client.create_pull_request(
+                project.github_repo_full_name,
+                title=request.pr_title or commit_msg.splitlines()[0][:120],
+                body=f"Pushed via AgentGraph-SE Copilot.\n\n- Updated `{clean_path}`\n- Commit: `{commit_sha[:7]}`",
+                head=target_branch,
+                base=base_branch,
+            )
+            pr_number = pr_res.get("number")
+            pr_url = pr_res.get("html_url")
+            if pr_number:
+                db.add(
+                    PullRequest(
+                        project_id=project.id,
+                        number=int(pr_number),
+                        title=pr_res.get("title") or commit_msg[:500],
+                        body=pr_res.get("body") or "",
+                        state="open",
+                        author=(user.full_name or integration.external_id if integration else user.email) or "copilot",
+                        base_branch=base_branch,
+                        head_branch=target_branch,
+                        review_count=0,
+                        commit_shas=json.dumps([commit_sha] if commit_sha else []),
+                        created_at=now_utc,
+                        updated_at=now_utc,
+                    )
+                )
+
+        if commit_sha:
+            commit_author = (commit_obj.get("author") or {})
+            author_name = (
+                commit_author.get("name")
+                or (user.full_name if user else None)
+                or (integration.external_id if integration else None)
+                or "Copilot"
+            )
+            author_email = commit_author.get("email") or (user.email if user else "")
+            gh_login = integration.external_id if integration else None
+            db.add(
+                Commit(
+                    project_id=project.id,
+                    sha=commit_sha,
+                    message=commit_msg,
+                    author_name=author_name,
+                    author_email=author_email,
+                    author_login=gh_login,
+                    branch=target_branch,
+                    on_default_branch=(target_branch == base_branch),
+                    parent_count=len(commit_obj.get("parents") or []),
+                    committed_at=now_utc,
+                    additions=max(1, len(request.content.splitlines())),
+                    deletions=0,
+                    changed_files=json.dumps([clean_path]),
+                )
+            )
+        project.synced_at = now_utc
+        await db.commit()
+    except (ValueError, GitHubRateLimitError) as exc:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        await db.rollback()
+        logger.exception("Copilot execute-action failed: %s", exc)
+        raise HTTPException(status_code=502, detail=f"GitHub push failed: {str(exc)}") from exc
+    finally:
+        await client.close()
+
+    from app.agents.project_intelligence import invalidate_project_intelligence_cache
+
+    invalidate_project_intelligence_cache(project.id)
+    summary_msg = (
+        f"Pushed commit {commit_sha[:7]} to {project.github_repo_full_name} "
+        f"({target_branch}) updating {clean_path}."
+    )
+    if pr_number:
+        summary_msg += f" Opened PR #{pr_number}."
+
+    return CopilotExecuteActionResponse(
+        success=True,
+        message=summary_msg,
+        project_id=str(project.id),
+        repo_full_name=project.github_repo_full_name,
+        branch=target_branch,
+        commit_sha=commit_sha or None,
+        commit_url=commit_url,
+        file_path=clean_path,
+        file_url=file_url,
+        pr_number=pr_number,
+        pr_url=pr_url,
+    )
 
 
 @router.get("/context", response_model=list[CopilotProjectContext])
@@ -112,20 +282,46 @@ async def get_copilot_projects_context(
     )
     issue_counts = {row[0]: row[1] for row in issue_counts_res.fetchall()}
 
-    # Load commits/PRs/matches in bulk so merged top_contributors match People view
+    # Load lightweight identity columns instead of full commit diffs / PR bodies
     all_commits_res = await db.execute(
-        select(Commit).where(Commit.project_id.in_(project_ids))
+        select(
+            Commit.project_id,
+            Commit.author_name,
+            Commit.author_email,
+            Commit.author_login,
+            Commit.committed_at,
+        ).where(Commit.project_id.in_(project_ids))
     )
-    commits_by_proj: dict[uuid.UUID, list[Commit]] = {pid: [] for pid in project_ids}
-    for c in all_commits_res.scalars().all():
-        commits_by_proj[c.project_id].append(c)
+    commits_by_proj: dict[uuid.UUID, list[SimpleNamespace]] = {pid: [] for pid in project_ids}
+    for row in all_commits_res.all():
+        commits_by_proj[row.project_id].append(
+            SimpleNamespace(
+                author_name=row.author_name,
+                author_email=row.author_email,
+                author_login=row.author_login,
+                committed_at=row.committed_at,
+            )
+        )
 
     all_prs_res = await db.execute(
-        select(PullRequest).where(PullRequest.project_id.in_(project_ids))
+        select(
+            PullRequest.project_id,
+            PullRequest.author,
+            PullRequest.merged_at,
+            PullRequest.updated_at,
+            PullRequest.created_at,
+        ).where(PullRequest.project_id.in_(project_ids))
     )
-    prs_by_proj: dict[uuid.UUID, list[PullRequest]] = {pid: [] for pid in project_ids}
-    for pr in all_prs_res.scalars().all():
-        prs_by_proj[pr.project_id].append(pr)
+    prs_by_proj: dict[uuid.UUID, list[SimpleNamespace]] = {pid: [] for pid in project_ids}
+    for row in all_prs_res.all():
+        prs_by_proj[row.project_id].append(
+            SimpleNamespace(
+                author=row.author,
+                merged_at=row.merged_at,
+                updated_at=row.updated_at,
+                created_at=row.created_at,
+            )
+        )
 
     all_matches_res = await db.execute(
         select(ContributorIdentityMatch).where(
@@ -138,7 +334,7 @@ async def get_copilot_projects_context(
     for m in all_matches_res.scalars().all():
         matches_by_proj[m.project_id].append(m)
 
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     contexts: list[CopilotProjectContext] = []
 
     for p in projects:

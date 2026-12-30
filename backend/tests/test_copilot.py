@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,6 +9,8 @@ from app.agents.copilot_orchestrator import CopilotOrchestrator
 from app.agents.graph_agent import GraphAgent
 from app.agents.project_intelligence import (
     assemble_project_intelligence,
+    invalidate_project_intelligence_cache,
+    load_and_build_project_intelligence,
     retrieve_query_context,
 )
 from app.models.engineering import Commit, Issue, Project, PullRequest
@@ -534,6 +537,10 @@ async def test_graph_agent_scopes_worked_with_to_project_and_searches():
     assert len(worked_with_queries) == 1
     assert "BELONGS_TO" in worked_with_queries[0]
     assert "$project_id" in worked_with_queries[0]
+
+    cochange_queries = [q for q, _ in queries_seen if "CO_CHANGED" in q]
+    assert len(cochange_queries) == 1
+    assert "$project_id" in cochange_queries[0]
 
     # Verify search_term triggers parameterized subgraph lookup scoped to project
     assert any("terms" in p for _, p in queries_seen)
@@ -1099,3 +1106,527 @@ def test_copilot_heavy_multi_hop_and_arbitrary_rust_repo_queries():
     )
     assert "c222222" in ans_cf
     assert "c111111" not in ans_cf
+
+
+@pytest.mark.asyncio
+async def test_copilot_rejects_hallucinated_llm_citations_and_blocks_trap_questions():
+    project, intel = _make_sample_intelligence()
+    mock_db = AsyncMock()
+    orchestrator = CopilotOrchestrator(mock_db)
+    repo_data = orchestrator._build_repo_compat_dict(intel)
+    sprint_data = orchestrator._build_sprint_compat_dict(intel)
+
+    # 1. Verify post-LLM claim validator rejects fabricated PR, SHA, Jira key, and file path
+    hallucinated_cases = [
+        "Merged in PR #999 by Krishnaraj.",
+        "Commit dead9999 introduced the regression.",
+        "Tracked in JIRA ticket ATT-999.",
+        "Updated `backend/nonexistent_module.py` last week.",
+    ]
+    for bad_text in hallucinated_cases:
+        ok, reasons = orchestrator._verify_llm_answer(
+            user_msg="What changed recently?",
+            llm_text=bad_text,
+            intelligence=intel,
+            retrieval=retrieve_query_context(intel, "What changed recently?"),
+        )
+        assert ok is False, f"Expected rejection for: {bad_text}"
+        assert len(reasons) >= 1
+
+    # 2. Verify _try_llm_completion drops hallucinated response and preserves grounded one + Coverage Note
+    hallucinating_provider = MagicMock()
+    hallucinating_provider.complete = AsyncMock(
+        return_value=MagicMock(content="PR #999 changed `backend/fake_file.py` in commit dead9999.")
+    )
+    ret_file = retrieve_query_context(intel, "Who modified face_verify.py?")
+    with (
+        patch("app.agents.copilot_orchestrator.settings.LLM_PROVIDER", "openai"),
+        patch("app.agents.copilot_orchestrator.settings.OPENAI_API_KEY", "sk-real-test-key"),
+        patch("app.agents.copilot_orchestrator.get_llm_provider", return_value=hallucinating_provider),
+    ):
+        rejected = await orchestrator._try_llm_completion(
+            user_msg="Who modified face_verify.py?",
+            active_project=project,
+            repo_data=repo_data,
+            sprint_data=sprint_data,
+            graph_data={"neo4j_available": False, "total_nodes": 0, "total_relationships": 0},
+            conversation_history=[],
+            intelligence=intel,
+            retrieval=ret_file,
+        )
+    assert rejected is None
+
+    grounded_provider = MagicMock()
+    grounded_provider.complete = AsyncMock(
+        return_value=MagicMock(content="Krishnaraj Singh modified `backend/face_verify.py` in PR #3.")
+    )
+    with (
+        patch("app.agents.copilot_orchestrator.settings.LLM_PROVIDER", "openai"),
+        patch("app.agents.copilot_orchestrator.settings.OPENAI_API_KEY", "sk-real-test-key"),
+        patch("app.agents.copilot_orchestrator.get_llm_provider", return_value=grounded_provider),
+    ):
+        accepted = await orchestrator._try_llm_completion(
+            user_msg="Who modified face_verify.py?",
+            active_project=project,
+            repo_data=repo_data,
+            sprint_data=sprint_data,
+            graph_data={"neo4j_available": False, "total_nodes": 0, "total_relationships": 0},
+            conversation_history=[],
+            intelligence=intel,
+            retrieval=ret_file,
+        )
+    assert accepted is not None
+    assert "Coverage Note" in accepted
+    assert "3 of 4 commits" in accepted
+
+    # 3. Verify trap questions (secrets & unmatched files) never invoke LLM provider
+    project_res = MagicMock()
+    project_res.scalars.return_value.all.return_value = [project]
+    mock_db_answer = AsyncMock()
+    mock_db_answer.execute.return_value = project_res
+    trap_orch = CopilotOrchestrator(mock_db_answer)
+    spy_provider = MagicMock()
+    spy_provider.complete = AsyncMock(return_value=MagicMock(content="Leaked fake secret"))
+
+    with (
+        patch("app.agents.copilot_orchestrator.load_and_build_project_intelligence", AsyncMock(return_value=intel)),
+        patch.object(GraphAgent, "get_graph_summary", AsyncMock(return_value={"neo4j_available": False, "total_nodes": 0, "total_relationships": 0})),
+        patch("app.agents.copilot_orchestrator.settings.LLM_PROVIDER", "openai"),
+        patch("app.agents.copilot_orchestrator.settings.OPENAI_API_KEY", "sk-real-test-key"),
+        patch("app.agents.copilot_orchestrator.get_llm_provider", return_value=spy_provider),
+    ):
+        resp_secret = await trap_orch.answer(
+            str(project.workspace_id),
+            CopilotChatRequest(project_id=str(project.id), message="What is the DATABASE_PASSWORD secret in .env?"),
+        )
+        resp_missing_file = await trap_orch.answer(
+            str(project.workspace_id),
+            CopilotChatRequest(project_id=str(project.id), message="Who changed nonexistent_quantum_module.rs?"),
+        )
+
+    spy_provider.complete.assert_not_awaited()
+    assert "did not find records" in resp_secret.answer or "does not store runtime secrets" in resp_secret.answer.lower()
+    assert "did not find records" in resp_missing_file.answer
+
+    # Verify a repo with generic/dynamic theme names ("Aws deployment", "Chagelog module") still refuses phantom traps
+    intel_with_dynamic_themes = {
+        **intel,
+        "timeline": {
+            **intel["timeline"],
+            "themes_summary": [
+                *intel["timeline"]["themes_summary"],
+                {"id": "pr-99-changelog-module", "label": "Chagelog module", "commit_count": 2},
+                {"id": "pr-100-aws-service", "label": "AWS production service", "commit_count": 2},
+            ],
+        },
+    }
+    ret_trap_dyn = retrieve_query_context(
+        intel_with_dynamic_themes,
+        "What does nonexistent_phantom_service_z99.rs do and what is the production AWS database password?",
+    )
+    assert ret_trap_dyn["asks_runtime_secret"] is True
+    assert ret_trap_dyn["matched_themes"] == []
+    assert "theme_lookup" not in ret_trap_dyn["intents"]
+
+    ret_trap_mod = retrieve_query_context(
+        intel_with_dynamic_themes,
+        "Who changed nonexistent_quantum_module.rs?",
+    )
+    assert ret_trap_mod["unmatched_explicit_file"] is True
+    assert ret_trap_mod["matched_themes"] == []
+    assert "theme_lookup" not in ret_trap_mod["intents"]
+
+    # 4. Verify "tell me about this proejct" with contributor history never hijacks into Contributor Comparison
+    #    and strips HTML comments / bot trailers from PR bodies
+    intel_with_trail = {
+        **intel,
+        "prs_catalog": [
+            {
+                **intel["prs_catalog"][0],
+                "body": "<!-- entire-trail-link-start -->\nhttps://entire.com/gh/org/repo/-/trails/1\n<!-- entire-trail-link-end -->\n> Clean JWT middleware\n<!-- claude-projects-attribution",
+            }
+        ],
+    }
+    history_with_names = [
+        ChatMessage(role="user", content="Who are the contributors?"),
+        ChatMessage(role="assistant", content="Active contributors: Krishnaraj Singh, Nandraj."),
+    ]
+    ret_typo = retrieve_query_context(
+        intel_with_trail,
+        "tell me about this proejct",
+        conversation_history=history_with_names,
+    )
+    assert "architecture" in ret_typo["intents"]
+    assert ret_typo["matched_people"] == []
+    assert ret_typo["analytical_result"] is None
+    ans_typo = orchestrator._extractive_reasoning(
+        user_msg="tell me about this proejct",
+        project=project,
+        repo_data=repo_data,
+        sprint_data=sprint_data,
+        graph_data={"neo4j_available": False, "total_nodes": 0, "total_relationships": 0},
+        intelligence=intel_with_trail,
+        retrieval=ret_typo,
+    )
+    ui_typo = orchestrator._build_structured_ui_payload(
+        user_msg="tell me about this proejct",
+        full_answer=ans_typo,
+        intelligence=intel_with_trail,
+        retrieval=ret_typo,
+        graph_data={"neo4j_available": False, "total_nodes": 0, "total_relationships": 0},
+    )
+    assert ui_typo["verdict_badge"] == "Plain-English Brief"
+    assert "<!--" not in ans_typo
+    assert "entire-trail-link" not in ans_typo
+    assert "server.js" not in ans_typo
+
+    # 5. Verify project-name collision with contributor alias ("Sisyphus (Decepticon improvements)")
+    #    and cybersecurity "scanner" commits never become "Contributor" or "QR attendance"
+    dec_proj = Project(
+        id=uuid.uuid4(),
+        workspace_id=uuid.uuid4(),
+        name="Decepticon",
+        description="Autonomous Hacking Agent for Red Team | Topics: agent, ai-penetration-testing, cybersecurity | Languages: Python, Rust, Go",
+        github_repo_full_name="BitterSecurity/Decepticon",
+        default_branch="main",
+        synced_at=datetime(2026, 12, 28, tzinfo=timezone.utc),
+    )
+    dec_commits = [
+        Commit(
+            id=uuid.uuid4(),
+            project_id=dec_proj.id,
+            sha="e1" * 20,
+            message="feat(recon): port unattached kg_ingest_nmap_xml scanner module",
+            author_name="Sisyphus (Decepticon improvements)",
+            author_email="sisyphus@decepticon.dev",
+            author_login="sisyphus-dev",
+            branch="main",
+            committed_at=datetime(2026, 12, 27, tzinfo=timezone.utc),
+            additions=120,
+            deletions=8,
+            changed_files='["runtime/nmap_scanner.rs"]',
+        ),
+    ]
+    dec_intel = assemble_project_intelligence(project=dec_proj, commits=dec_commits, prs=[], issues=[])
+    dec_theme_labels = [t["label"] for t in dec_intel["timeline"]["themes_summary"]]
+    assert "QR attendance & check-in" not in dec_theme_labels
+
+    q_outside = "What is Decepticon about? Explain simply for someone outside the team."
+    ret_outside = retrieve_query_context(dec_intel, q_outside)
+    assert "architecture" in ret_outside["intents"]
+    assert ret_outside["matched_people"] == []
+    assert ret_outside["unmatched_explicit_file"] is False
+    ans_outside = orchestrator._extractive_reasoning(
+        user_msg=q_outside,
+        project=dec_proj,
+        repo_data=orchestrator._build_repo_compat_dict(dec_intel),
+        sprint_data=orchestrator._build_sprint_compat_dict(dec_intel),
+        graph_data={"neo4j_available": False, "total_nodes": 0, "total_relationships": 0},
+        intelligence=dec_intel,
+        retrieval=ret_outside,
+    )
+    ui_outside = orchestrator._build_structured_ui_payload(
+        user_msg=q_outside,
+        full_answer=ans_outside,
+        intelligence=dec_intel,
+        retrieval=ret_outside,
+        graph_data={"neo4j_available": False, "total_nodes": 0, "total_relationships": 0},
+    )
+    assert ui_outside["verdict_badge"] == "Plain-English Brief"
+    assert "Sisyphus" not in ui_outside["verdict_title"]
+
+    # Arbitrary free-form topic question uses stemmed topic synthesis + proofs
+    q_nmap = "How does nmap scanning ingestion work?"
+    ret_nmap = retrieve_query_context(dec_intel, q_nmap)
+    assert "topic_search" in ret_nmap["intents"]
+    assert len(ret_nmap["topic_commits"]) == 1
+    ans_nmap = orchestrator._extractive_reasoning(
+        user_msg=q_nmap,
+        project=dec_proj,
+        repo_data=orchestrator._build_repo_compat_dict(dec_intel),
+        sprint_data=orchestrator._build_sprint_compat_dict(dec_intel),
+        graph_data={"neo4j_available": False, "total_nodes": 0, "total_relationships": 0},
+        intelligence=dec_intel,
+        retrieval=ret_nmap,
+    )
+    assert "kg_ingest_nmap_xml" in ans_nmap or "nmap_scanner.rs" in ans_nmap
+
+    # Verify "auth priority" does NOT hijack into next_steps ("priorities") and "open issues" does not hijack into file_lookup
+    ret_prio = retrieve_query_context(intel, "What PRs fixed auth priority?")
+    assert "next_steps" not in ret_prio["intents"]
+    assert "topic_search" in ret_prio["intents"] or "prs_overview" in ret_prio["intents"]
+
+    ret_iss_topic = retrieve_query_context(intel, "What open issues affect verify?")
+    assert "file_lookup" not in ret_iss_topic["intents"]
+
+
+@pytest.mark.asyncio
+async def test_project_intelligence_cache_hits_and_invalidates():
+    project, _ = _make_sample_intelligence()
+    invalidate_project_intelligence_cache(project.id)
+
+    def _scalar_list(items):
+        m = MagicMock()
+        m.scalars.return_value.all.return_value = items
+        return m
+
+    def _scalar_one(val=None):
+        m = MagicMock()
+        m.scalar_one_or_none.return_value = val
+        return m
+
+    c1 = Commit(
+        id=uuid.uuid4(),
+        project_id=project.id,
+        sha="1" * 40,
+        message="feat: initial commit",
+        author_name="Alice",
+        author_email="alice@example.com",
+        author_login="alice",
+        branch="main",
+        committed_at=datetime(2026, 1, 10, tzinfo=timezone.utc),
+        additions=10,
+        deletions=0,
+        changed_files='["app.py"]',
+    )
+    c2 = Commit(
+        id=uuid.uuid4(),
+        project_id=project.id,
+        sha="2" * 40,
+        message="fix: second commit",
+        author_name="Alice",
+        author_email="alice@example.com",
+        author_login="alice",
+        branch="main",
+        committed_at=datetime(2026, 1, 11, tzinfo=timezone.utc),
+        additions=5,
+        deletions=1,
+        changed_files='["app.py"]',
+    )
+
+    mock_db = AsyncMock()
+    # Call 1 (1 commit) + Call 2 (same 1 commit -> cache hit) + Call 3 (2 commits -> auto state miss) + Call 4 (explicit invalidate)
+    mock_db.execute.side_effect = [
+        _scalar_list([c1]), _scalar_list([]), _scalar_list([]), _scalar_list([]), _scalar_list([]), _scalar_list([]), _scalar_one(None), _scalar_one(None),
+        _scalar_list([c1]), _scalar_list([]), _scalar_list([]), _scalar_list([]), _scalar_list([]), _scalar_list([]), _scalar_one(None), _scalar_one(None),
+        _scalar_list([c1, c2]), _scalar_list([]), _scalar_list([]), _scalar_list([]), _scalar_list([]), _scalar_list([]), _scalar_one(None), _scalar_one(None),
+        _scalar_list([c1, c2]), _scalar_list([]), _scalar_list([]), _scalar_list([]), _scalar_list([]), _scalar_list([]), _scalar_one(None), _scalar_one(None),
+    ]
+
+    with patch(
+        "app.agents.project_intelligence.assemble_project_intelligence",
+        wraps=assemble_project_intelligence,
+    ) as spy_assemble:
+        res1 = await load_and_build_project_intelligence(mock_db, project, include_live_github=False)
+        res2 = await load_and_build_project_intelligence(mock_db, project, include_live_github=False)
+        assert res1 is res2
+        assert spy_assemble.call_count == 1
+
+        res3 = await load_and_build_project_intelligence(mock_db, project, include_live_github=False)
+        assert res3["overview"]["total_commits"] == 2
+        assert spy_assemble.call_count == 2
+
+        invalidate_project_intelligence_cache(project.id)
+        res4 = await load_and_build_project_intelligence(mock_db, project, include_live_github=False)
+        assert res4["overview"]["total_commits"] == 2
+        assert spy_assemble.call_count == 3
+
+    invalidate_project_intelligence_cache(project.id)
+
+
+def test_copilot_avoids_repo_noun_contributor_collision_and_counts_only_synced_jira_keys():
+    zk_proj = Project(
+        id=uuid.uuid4(),
+        workspace_id=uuid.uuid4(),
+        name="Apache ZooKeeper",
+        github_repo_full_name="apache/zookeeper",
+        jira_project_key="ZOOKEEPER",
+        default_branch="master",
+        synced_at=datetime(2026, 12, 30, tzinfo=timezone.utc),
+    )
+    c1 = Commit(
+        id=uuid.uuid4(),
+        project_id=zk_proj.id,
+        sha="a1" * 20,
+        message="ZOOKEEPER-5106: Upgrade Netty for JDK-17 support",
+        author_name="asf-gitbox-commits",
+        author_email="commits-a@apache.org",
+        author_login="asf-gitbox-commits",
+        branch="master",
+        committed_at=datetime(2026, 12, 28, tzinfo=timezone.utc),
+        additions=10,
+        deletions=2,
+        changed_files='["pom.xml"]',
+    )
+    c2 = Commit(
+        id=uuid.uuid4(),
+        project_id=zk_proj.id,
+        sha="b2" * 20,
+        message="Clean up README notes",
+        author_name="roy-commits",
+        author_email="commits-r@apache.org",
+        author_login="roy-commits",
+        branch="master",
+        committed_at=datetime(2026, 12, 29, tzinfo=timezone.utc),
+        additions=4,
+        deletions=1,
+        changed_files='["README.md"]',
+    )
+    pr_jira = PullRequest(
+        id=uuid.uuid4(),
+        project_id=zk_proj.id,
+        number=101,
+        title="ZOOKEEPER-5106: Upgrade Netty",
+        body="Fixes ZOOKEEPER-5106",
+        state="merged",
+        author="asf-gitbox-commits",
+        base_branch="master",
+        head_branch="ZOOKEEPER-5106",
+        review_count=1,
+        created_at=datetime(2026, 12, 27, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 12, 28, tzinfo=timezone.utc),
+        merged_at=datetime(2026, 12, 28, tzinfo=timezone.utc),
+    )
+    pr_jdk_only = PullRequest(
+        id=uuid.uuid4(),
+        project_id=zk_proj.id,
+        number=102,
+        title="Support JDK-17 builds",
+        body="No Jira key, only JDK-17 and UTF-8",
+        state="merged",
+        author="roy-commits",
+        base_branch="master",
+        head_branch="jdk17-ci",
+        review_count=0,
+        created_at=datetime(2026, 12, 29, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 12, 29, tzinfo=timezone.utc),
+        merged_at=datetime(2026, 12, 29, tzinfo=timezone.utc),
+    )
+    ji = Issue(
+        id=uuid.uuid4(),
+        project_id=zk_proj.id,
+        source="jira",
+        external_id="135001",
+        issue_key="ZOOKEEPER-5106",
+        summary="Upgrade Netty",
+        status="Resolved",
+        sprint_name="Release 3.11.0",
+        is_closed=True,
+        created_at=datetime(2026, 12, 20, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 12, 28, tzinfo=timezone.utc),
+    )
+
+    zk_intel = assemble_project_intelligence(
+        project=zk_proj, commits=[c1, c2], prs=[pr_jira, pr_jdk_only], issues=[ji]
+    )
+    ret_counts = retrieve_query_context(zk_intel, "How many commits, PRs, and issues are in this project?")
+    assert ret_counts["matched_people"] == []
+    assert ret_counts["analytical_result"] is None
+
+    ret_trace = retrieve_query_context(zk_intel, "How does Jira connect to GitHub in this project?")
+    ar = ret_trace["analytical_result"]
+    assert ar is not None
+    assert ar["kind"] == "jira_github_traceability"
+    assert ar["jira_total"] == 1
+    assert ar["prs_with_jira"] == 1
+
+
+@pytest.mark.asyncio
+async def test_copilot_casual_humor_track_changes_and_push_commit_draft():
+    project, intel = _make_sample_intelligence()
+    mock_db = AsyncMock()
+    proj_res = MagicMock()
+    proj_res.scalars.return_value.all.return_value = [project]
+    integ_res = MagicMock()
+    integ_res.scalar_one_or_none.return_value = SimpleNamespace(access_token="ghp_testtoken123", external_id="dev", is_active=True)
+    mock_db.execute.side_effect = [
+        proj_res,  # chat 1 project list
+        proj_res,  # chat 2 project list
+        proj_res,  # chat 3 project list
+        integ_res,  # track_changes _get_github_token
+        proj_res,  # chat 4 project list
+        integ_res,  # push_commit _get_github_token
+    ]
+
+    orch = CopilotOrchestrator(mock_db)
+
+    with (
+        patch("app.agents.copilot_orchestrator.load_and_build_project_intelligence", AsyncMock(return_value=intel)),
+        patch.object(GraphAgent, "get_graph_summary", AsyncMock(return_value={"neo4j_available": False, "total_nodes": 0, "total_relationships": 0})),
+        patch.object(CopilotOrchestrator, "_try_llm_completion", AsyncMock(return_value=None)),
+    ):
+        # 1. Natural human greeting
+        r_hi = await orch.answer(
+            project.workspace_id,
+            CopilotChatRequest(project_id=str(project.id), message="Hey bro, kaisa hai?"),
+        )
+        assert r_hi.verdict_badge == "Copilot Chat"
+        assert "did not find" not in r_hi.answer.lower()
+        assert project.name in r_hi.answer
+
+        # 2. Grounded humor / roast
+        r_roast = await orch.answer(
+            project.workspace_id,
+            CopilotChatRequest(project_id=str(project.id), message="Roast this repo with humor"),
+        )
+        assert r_roast.verdict_badge == "Repo Roast & Trivia"
+        assert "roast" in r_roast.answer.lower() or "git" in r_roast.answer.lower()
+
+        # 3. Track live changes & diff
+        with patch("app.agents.copilot_orchestrator.GitHubClient") as mock_gh_cls:
+            gh_inst = mock_gh_cls.return_value
+            gh_inst.get_recent_commits_with_total = AsyncMock(
+                return_value=[
+                    {
+                        "sha": "ff" * 20,
+                        "html_url": "https://github.com/org/repo/commit/" + "ff" * 20,
+                        "commit": {
+                            "message": "feat: add live socket heartbeat",
+                            "author": {"name": "Alice", "date": "2026-12-30T10:00:00Z"},
+                        },
+                    }
+                ]
+            )
+            gh_inst.get_commit_detail = AsyncMock(
+                return_value={
+                    "sha": "ff" * 20,
+                    "html_url": "https://github.com/org/repo/commit/" + "ff" * 20,
+                    "commit": {
+                        "message": "feat: add live socket heartbeat",
+                        "author": {"name": "Alice"},
+                    },
+                    "files": [
+                        {
+                            "filename": "backend/ws.py",
+                            "status": "modified",
+                            "additions": 12,
+                            "deletions": 2,
+                            "patch": "@@ -1,2 +1,4 @@\n+ping_interval = 10",
+                        }
+                    ],
+                }
+            )
+            gh_inst.close = AsyncMock()
+
+            r_track = await orch.answer(
+                project.workspace_id,
+                CopilotChatRequest(project_id=str(project.id), message="Track live GitHub changes"),
+            )
+            assert r_track.verdict_badge == "Live Change Tracker"
+            assert "backend/ws.py" in r_track.answer
+            assert "ping_interval = 10" in r_track.answer
+
+            # 4. Safe push commit draft (preview + pending_action, never writes without approval)
+            gh_inst.get_file_content = AsyncMock(return_value=None)
+            r_push = await orch.answer(
+                project.workspace_id,
+                CopilotChatRequest(
+                    project_id=str(project.id),
+                    message="Create docs/STATUS.md with a summary and push on a new branch with PR",
+                ),
+            )
+            assert r_push.pending_action is not None
+            assert r_push.pending_action.file_path == "docs/STATUS.md"
+            assert r_push.pending_action.open_pr is True
+            assert r_push.pending_action.branch.startswith("copilot/")
+            assert r_push.verdict_badge == "Commit Draft Ready"

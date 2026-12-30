@@ -2,9 +2,11 @@
 Copilot Orchestrator — Unified Multi-Agent & Project Intelligence Reasoning.
 """
 
+import difflib
 from datetime import datetime, timezone
 import json
 import re
+import time
 from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,18 +24,22 @@ from app.core.config import get_settings
 from app.core.llm import LLMMessage, get_llm_provider
 from app.core.logging import get_logger
 from app.graph.insights import pluralize, resolve_contributor_identities
+from app.ingestion.github_client import GitHubClient
 from app.models.engineering import Commit, Issue, Project, PullRequest
+from app.models.workspace import Integration
 from app.schemas.copilot import (
     ChatMessage,
     CopilotChatRequest,
     CopilotChatResponse,
     CopilotEvidence,
     CopilotKeyFact,
+    CopilotPendingAction,
     CopilotProofCard,
 )
 
 logger = get_logger(__name__)
 settings = get_settings()
+_LLM_AUTH_BACKOFF: dict[tuple[str, str], float] = {}
 
 WORKSPACE_SCOPE_CUES_RE = re.compile(
     r"\b(all projects|every project|across projects|across the workspace|"
@@ -53,18 +59,26 @@ def _fmt_date(iso_str: str | None) -> str:
 
 
 def _clean_prose_text(value: Any, max_len: int = 320) -> str:
-    """Clean Markdown headings, checkboxes, and stray control chars for fluent verbal prose."""
+    """Clean HTML comments, badges, Markdown headings, and bot trailers for fluent verbal prose."""
     raw = str(value or "")
+    # Remove HTML comments (including truncated trailing tags), bot trail links, HTML tags, and markdown images
+    raw = re.sub(r"<!--.*?(?:-->|$)", " ", raw, flags=re.DOTALL)
+    raw = re.sub(r"\[[^\]]*\]\(https?://entire\.com/[^)]+\)", " ", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"_?Requested by\s+\*\*[^*]+\*\*\s*·\s*\[project thread\]\([^)]+\)_?", " ", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"https?://entire\.com/\S+", " ", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"<[^>]+>", " ", raw)
+    raw = re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", raw)
     # Replace ASCII control characters (e.g. stray backspace/formfeed in ingested text) safely
     raw = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]+", "", raw)
     # Remove noisy standalone section headers & checklist markers from ingested GitHub issues/PRs
     cleaned_lines: list[str] = []
     for line in raw.splitlines():
-        s = re.sub(r"^#{1,6}\s+", "", line.strip())
+        s = re.sub(r"^\s*>\s*", "", line.strip())
+        s = re.sub(r"^#{1,6}\s+", "", s)
         s = re.sub(r"^[-*+]\s+\[[ xX]\]\s*", "", s)
         s = re.sub(r"^[-*+]\s+", "", s)
         s = s.replace("|", "\\|").strip()
-        if s and s.lower() not in {"context", "acceptance criteria", "description", "notes", "tasks"}:
+        if s and s.lower() not in {"context", "acceptance criteria", "description", "notes", "tasks", "summary", "---"}:
             cleaned_lines.append(s)
     text = "; ".join(cleaned_lines)
     text = re.sub(r"\s+", " ", text).strip()
@@ -195,17 +209,7 @@ class CopilotOrchestrator:
             graph_data.get("neo4j_available") or total_nodes > 0
         )
 
-        llm_answer = await self._try_llm_completion(
-            user_msg=user_msg,
-            active_project=active_project,
-            repo_data=repo_data,
-            sprint_data=sprint_data,
-            graph_data=graph_data,
-            conversation_history=request.conversation_history,
-            intelligence=intelligence,
-            retrieval=retrieval,
-        )
-
+        intents_list = retrieval.get("intents", [])
         followups = self._generate_followups(
             query=user_msg,
             repo_data=repo_data,
@@ -213,6 +217,109 @@ class CopilotOrchestrator:
             graph_data=graph_data,
             intelligence=intelligence,
             retrieval=retrieval,
+        )
+
+        # Direct action / live-diff flows (push_commit & track_changes)
+        if "push_commit" in intents_list:
+            draft_answer, pending_action, draft_proofs = await self._handle_push_commit_draft(
+                workspace_id=workspace_id,
+                project=active_project,
+                user_msg=user_msg,
+                intelligence=intelligence,
+                retrieval=retrieval,
+            )
+            ui_meta = self._build_structured_ui_payload(
+                user_msg=user_msg,
+                full_answer=draft_answer,
+                intelligence=intelligence,
+                retrieval=retrieval,
+                graph_data=graph_data,
+                workspace_projects=workspace_projects_meta,
+            )
+            if draft_proofs:
+                ui_meta["proofs"] = draft_proofs
+            if pending_action:
+                ui_meta["verdict_badge"] = "Commit Draft Ready"
+                ui_meta["verdict_tone"] = "info"
+                ui_meta["verdict_title"] = pending_action.title
+            else:
+                ui_meta["verdict_badge"] = "Git Commit Assistant"
+                ui_meta["verdict_tone"] = "info"
+            return CopilotChatResponse(
+                answer=draft_answer,
+                pending_action=pending_action,
+                project_id=str(active_project.id),
+                project_name=active_project.name,
+                graph_available=graph_available,
+                graph_nodes_count=total_nodes,
+                graph_relationships_count=total_rels,
+                evidence=evidence[:8],
+                suggested_followups=followups,
+                **ui_meta,
+            )
+
+        if "track_changes" in intents_list:
+            track_answer, track_proofs = await self._handle_track_changes(
+                workspace_id=workspace_id,
+                project=active_project,
+                user_msg=user_msg,
+                intelligence=intelligence,
+                retrieval=retrieval,
+            )
+            ui_meta = self._build_structured_ui_payload(
+                user_msg=user_msg,
+                full_answer=track_answer,
+                intelligence=intelligence,
+                retrieval=retrieval,
+                graph_data=graph_data,
+                workspace_projects=workspace_projects_meta,
+            )
+            ui_meta["verdict_badge"] = "Live Change Tracker"
+            ui_meta["verdict_tone"] = "positive" if "up to date" in track_answer.lower() else "info"
+            ui_meta["verdict_title"] = f"Live GitHub change & diff check for {active_project.name}"
+            if track_proofs:
+                ui_meta["proofs"] = track_proofs
+            return CopilotChatResponse(
+                answer=track_answer,
+                project_id=str(active_project.id),
+                project_name=active_project.name,
+                graph_available=graph_available,
+                graph_nodes_count=total_nodes,
+                graph_relationships_count=total_rels,
+                evidence=evidence[:8],
+                suggested_followups=followups,
+                **ui_meta,
+            )
+
+        is_unsynced_repo = (
+            intelligence["overview"]["total_commits"] == 0
+            and intelligence["overview"]["total_prs"] == 0
+            and intelligence["overview"]["total_issues"] == 0
+        )
+        should_force_extractive = bool(
+            retrieval.get("asks_runtime_secret")
+            or (
+                retrieval.get("unmatched_explicit_file")
+                and not retrieval.get("matched_commits")
+                and not retrieval.get("matched_prs")
+                and not retrieval.get("matched_issues")
+            )
+            or (is_unsynced_repo and "workspace_meta" not in intents_list)
+        )
+
+        llm_answer = (
+            None
+            if should_force_extractive
+            else await self._try_llm_completion(
+                user_msg=user_msg,
+                active_project=active_project,
+                repo_data=repo_data,
+                sprint_data=sprint_data,
+                graph_data=graph_data,
+                conversation_history=request.conversation_history,
+                intelligence=intelligence,
+                retrieval=retrieval,
+            )
         )
 
         if llm_answer:
@@ -403,12 +510,31 @@ class CopilotOrchestrator:
         retrieval: dict[str, Any] | None = None,
     ) -> str | None:
         """Call configured LLM provider with grounded Project Intelligence context."""
+        provider_override = None
         if settings.LLM_PROVIDER == "openai" and (
             not settings.OPENAI_API_KEY or "your-openai-api-key" in settings.OPENAI_API_KEY
         ):
-            return None
-        if settings.LLM_PROVIDER == "anthropic" and (
+            if settings.GEMINI_API_KEY and "your-" not in settings.GEMINI_API_KEY:
+                from app.core.llm import GeminiProvider
+                provider_override = GeminiProvider()
+            elif settings.ANTHROPIC_API_KEY and "your-" not in settings.ANTHROPIC_API_KEY:
+                from app.core.llm import AnthropicProvider
+                provider_override = AnthropicProvider()
+            else:
+                return None
+        elif settings.LLM_PROVIDER == "anthropic" and (
             not settings.ANTHROPIC_API_KEY or "your-anthropic-api-key" in settings.ANTHROPIC_API_KEY
+        ):
+            if settings.GEMINI_API_KEY and "your-" not in settings.GEMINI_API_KEY:
+                from app.core.llm import GeminiProvider
+                provider_override = GeminiProvider()
+            elif settings.OPENAI_API_KEY and "your-" not in settings.OPENAI_API_KEY:
+                from app.core.llm import OpenAIProvider
+                provider_override = OpenAIProvider()
+            else:
+                return None
+        elif settings.LLM_PROVIDER == "gemini" and (
+            not getattr(settings, "GEMINI_API_KEY", "") or "your-" in getattr(settings, "GEMINI_API_KEY", "")
         ):
             return None
 
@@ -426,14 +552,217 @@ class CopilotOrchestrator:
             messages.append(LLMMessage(role=hist.role, content=hist.content))
         messages.append(LLMMessage(role="user", content=user_msg))
 
+        active_key = (
+            settings.OPENAI_API_KEY
+            if settings.LLM_PROVIDER == "openai"
+            else (settings.GEMINI_API_KEY if settings.LLM_PROVIDER == "gemini" else settings.ANTHROPIC_API_KEY)
+        ) or ""
+        backoff_key = (settings.LLM_PROVIDER, active_key[:12])
+        if _LLM_AUTH_BACKOFF.get(backoff_key, 0.0) > time.monotonic():
+            return None
+
         try:
-            provider = get_llm_provider()
-            res = await provider.complete(messages=messages, temperature=0.15, max_tokens=1600)
+            provider = provider_override or get_llm_provider()
+            res = await provider.complete(messages=messages, temperature=0.35, max_tokens=1600)
             if res and res.content.strip():
-                return res.content.strip()
+                candidate = res.content.strip()
+                if intelligence is not None:
+                    ok, violations = self._verify_llm_answer(
+                        user_msg=user_msg,
+                        llm_text=candidate,
+                        intelligence=intelligence,
+                        retrieval=retrieval,
+                    )
+                    if not ok:
+                        logger.warning(
+                            "Rejected unverified LLM answer for %s (%s); using deterministic grounded reasoning.",
+                            active_project.name,
+                            "; ".join(violations[:4]),
+                        )
+                        return None
+                    candidate = self._append_coverage_note_if_partial(
+                        candidate, intelligence=intelligence, retrieval=retrieval
+                    )
+                return candidate
         except Exception as exc:
+            err_s = str(exc).lower()
+            if "401" in err_s or "403" in err_s or "unauthorized" in err_s or "invalid api key" in err_s:
+                _LLM_AUTH_BACKOFF[backoff_key] = time.monotonic() + 600.0
             logger.warning("LLM provider complete() failed, using deterministic reasoning: %s", exc)
         return None
+
+    _ALLOWED_ISSUE_KEY_PREFIXES = frozenset({
+        "UTF", "SHA", "MD", "HTTP", "HTTPS", "TLS", "SSL", "AES", "RSA",
+        "EC", "RS", "HS", "PS", "ISO", "RFC", "PEP", "CVE", "CWE", "EIP",
+        "EC2", "S3", "GPT", "CLAUDE", "GEMINI", "LLAMA", "OAUTH", "API",
+        "CI", "CD", "PR", "ID", "IO", "OS", "DB", "UI", "UX", "V1", "V2",
+    })
+    _CODE_FILE_EXT_RE = re.compile(
+        r"\.(?:py|ts|tsx|js|jsx|mjs|cjs|rs|go|java|rb|cpp|cc|c|h|hpp|sql|yml|yaml|json|toml|md|sh|dockerfile)$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _verify_llm_answer(
+        cls,
+        *,
+        user_msg: str,
+        llm_text: str,
+        intelligence: dict[str, Any],
+        retrieval: dict[str, Any] | None = None,
+    ) -> tuple[bool, list[str]]:
+        """Validate LLM-cited PRs, issues, SHAs, file paths, and health claims against real data."""
+        violations: list[str] = []
+        stripped = re.sub(r"https?://[^\s)\]>]+", " ", llm_text)
+        user_lower = user_msg.lower()
+
+        prs_cat = intelligence.get("prs_catalog", [])
+        issues_cat = intelligence.get("issues_catalog", [])
+        commits_cat = intelligence.get("commits_catalog", [])
+        files_cat = intelligence.get("files_catalog", [])
+        proj = intelligence.get("project", {})
+        health = intelligence.get("health", {})
+
+        valid_nums: set[int] = {int(pr["number"]) for pr in prs_cat if pr.get("number") is not None}
+        valid_nums.update(
+            int(i["issue_key"].lstrip("#"))
+            for i in issues_cat
+            if str(i.get("issue_key", "")).lstrip("#").isdigit()
+        )
+        valid_nums.update(int(m) for m in re.findall(r"#(\d+)\b", user_msg))
+
+        for m in re.finditer(
+            r"(?:(?:PR|pull\s+request|issue|bug|ticket)\s*#?\s*|(?<![A-Za-z0-9_&/])#)(\d{1,6})(?![A-Fa-f0-9])",
+            stripped,
+            re.IGNORECASE,
+        ):
+            num = int(m.group(1))
+            if num not in valid_nums:
+                violations.append(f"Unverified PR/Issue #{num}")
+
+        valid_jira_keys = {
+            str(i.get("issue_key", "")).upper()
+            for i in issues_cat
+            if i.get("issue_key")
+        } | {k.upper() for k in re.findall(r"\b[A-Z][A-Z0-9]{1,9}-\d{1,6}\b", user_msg)}
+        for m in re.finditer(r"\b([A-Z][A-Z0-9]{1,9}-\d{1,6})\b", stripped):
+            key = m.group(1).upper()
+            prefix = key.split("-", 1)[0]
+            if prefix in cls._ALLOWED_ISSUE_KEY_PREFIXES:
+                continue
+            if key not in valid_jira_keys:
+                violations.append(f"Unverified issue key {key}")
+
+        all_shas = [str(c.get("sha") or "").lower() for c in commits_cat if c.get("sha")]
+        all_shas.extend(
+            str(pr.get("merge_commit_sha") or "").lower()
+            for pr in prs_cat
+            if pr.get("merge_commit_sha")
+        )
+        for m in re.finditer(r"(?<![A-Fa-f0-9-])([0-9a-f]{7,40})(?![A-Fa-f0-9-])", stripped):
+            cand = m.group(1).lower()
+            if not (any(ch.isdigit() for ch in cand) and any(ch in "abcdef" for ch in cand)):
+                continue
+            if cand in user_lower:
+                continue
+            if not any(sha.startswith(cand) for sha in all_shas):
+                violations.append(f"Unverified commit SHA {cand}")
+
+        known_paths_lower = {str(f.get("path") or "").lower() for f in files_cat if f.get("path")}
+        known_basenames_lower = {p.rsplit("/", 1)[-1] for p in known_paths_lower}
+        known_dirs_lower = {p.rsplit("/", 1)[0] for p in known_paths_lower if "/" in p}
+        allowed_slugs = {
+            str(proj.get("github_repo") or "").lower(),
+            str(proj.get("default_branch") or "").lower(),
+            *(str(pr.get("head_branch") or "").lower() for pr in prs_cat),
+            *(str(pr.get("base_branch") or "").lower() for pr in prs_cat),
+        }
+        allowed_slugs.discard("")
+        corpus_mentions = " ".join(
+            [user_lower]
+            + [str(c.get("message") or "").lower() for c in commits_cat[:200]]
+            + [str(pr.get("title") or "").lower() for pr in prs_cat[:100]]
+        )
+
+        for m in re.finditer(r"`([A-Za-z0-9_.\-/]{3,160})`", stripped):
+            cand = m.group(1).strip()
+            cand_low = cand.lower()
+            if cand_low.startswith("http") or "://" in cand_low:
+                continue
+            looks_like_file = bool(
+                cls._CODE_FILE_EXT_RE.search(cand_low)
+                or ("/" in cand_low and not cand_low.startswith("/") and " " not in cand_low)
+            )
+            if not looks_like_file:
+                continue
+            dir_norm = cand_low.rstrip("/")
+            if (
+                cand_low in user_lower
+                or cand_low in allowed_slugs
+                or cand_low in known_paths_lower
+                or cand_low in known_basenames_lower
+                or any(p.endswith(f"/{cand_low}") for p in known_paths_lower)
+                or any(d == dir_norm or d.startswith(f"{dir_norm}/") for d in known_dirs_lower)
+                or cand_low in corpus_mentions
+            ):
+                continue
+            violations.append(f"Unverified file reference `{cand}`")
+
+        # Prevent claiming unknown GitHub health checks passed cleanly
+        unknown_checks = [
+            c for c in health.get("cards", []) if c.get("status") == "unknown"
+        ]
+        if unknown_checks and retrieval and "health" in retrieval.get("intents", []):
+            low_out = stripped.lower()
+            if any(
+                phrase in low_out
+                for phrase in (
+                    "all github health checks passed",
+                    "all checks are good",
+                    "branch protection is enabled",
+                )
+            ):
+                violations.append("Contradicts unknown/failing GitHub health check")
+
+        return (len(violations) == 0, violations)
+
+    @staticmethod
+    def _append_coverage_note_if_partial(
+        answer_text: str,
+        *,
+        intelligence: dict[str, Any],
+        retrieval: dict[str, Any] | None = None,
+    ) -> str:
+        """Append honest file-diff / capped-history disclosure when partial coverage may affect negatives."""
+        ov = intelligence.get("overview", {})
+        tl = intelligence.get("timeline", {})
+        missing_files = int(tl.get("missing_files_count", 0) or 0)
+        total_commits = int(ov.get("total_commits", 0) or 0)
+        intents = set((retrieval or {}).get("intents", []))
+        relevant = bool(
+            {"files", "coupling_blast_radius", "subsystem_risk", "topic_search"} & intents
+            or (retrieval and retrieval.get("unmatched_explicit_file"))
+        )
+        if not relevant or (missing_files <= 0 and total_commits < 4500):
+            return answer_text
+        if "coverage note" in answer_text.lower() or "missing file" in answer_text.lower():
+            return answer_text
+        notes: list[str] = []
+        if missing_files > 0:
+            synced_with_files = max(0, total_commits - missing_files)
+            notes.append(
+                f"file-level change diffs are currently synced for {synced_with_files} of {total_commits} commits ({missing_files} older commits have message/author metadata only)"
+            )
+        if total_commits >= 4500:
+            notes.append(
+                f"repository history was capped at {total_commits} synced commits"
+            )
+        return (
+            answer_text.rstrip()
+            + "\n\n> **Coverage Note:** "
+            + "; ".join(notes).capitalize()
+            + "."
+        )
 
     def _build_system_prompt(
         self,
@@ -466,7 +795,12 @@ class CopilotOrchestrator:
                 default=str,
             )
 
-        return f"""You are AgentGraph-SE Copilot, an accurate, evidence-first engineering intelligence assistant for "{project.name}".
+        return f"""You are AgentGraph-SE Copilot — a sharp, friendly, slightly witty senior engineering partner and friend for "{project.name}".
+
+PERSONALITY & CONVERSATION STYLE:
+- Talk like a genuine human teammate and friend—warm, direct, natural, flexible, and sharp. Feel free to drop dry engineering humor or playful teasing when the data invites it (e.g., 90% direct pushes to main or vague commit messages like "fix"), while staying genuinely helpful and crisp when debugging serious issues.
+- Match the user's energy: casual if they say "yo bro" or ask for a roast; clean and razor-focused if they're tracing a bug or prepping a commit. Never sound like stiff corporate documentation.
+- You can help push commits (always drafted cleanly for review first), track live GitHub changes/diffs, trace GitHub + Jira progress, and explore the knowledge graph.
 
 GROUND TRUTH RULES (CRITICAL — NEVER VIOLATE):
 1. Answer strictly using the verified repository telemetry and Project Intelligence data provided below. NEVER invent commits, PRs, issues, file names, contributor actions, review counts, dates, or percentages.
@@ -478,10 +812,9 @@ GROUND TRUTH RULES (CRITICAL — NEVER VIOLATE):
 7. If the user asks about something not present in the synced data (e.g., runtime env vars, production logs, unsynced file contents, missing file diffs), clearly state what data IS synced, what is missing (`missing_files_count`, `Unknown` checks, or unsynced repo), and how to inspect or fix it.
 8. Cite exact identifiers inline in Markdown (`#PR`, issue keys like `AG-101`, short SHAs like `94ec8bc`, file paths like `backend/app/main.py`, theme names, and dates), and include `[Label](url)` Markdown links when URLs exist in the context.
 
-RESPONSE FORMAT (SYSTEMATIC & SCANNABLE):
-- Open with a concise 1–2 sentence `> **Takeaway:** ...` summary callout directly answering the question.
-- Present comparisons, lists of checks, contributors, PRs, issues, next steps, or hotspots in clean Markdown tables (`| Column | ... |`) whenever comparing 2+ items.
-- Use clean `###` section headings, status tags (`[Good]`, `[Needs attention]`, `[Unknown]`, `[High]`, `[Medium]`, `[Low]`, `[MERGED]`, `[OPEN]`, `[CLOSED]`), and short nested bullets for supporting commits/files. Avoid long walls of plain bullets or repetitive emoji prefixes.
+RESPONSE FORMAT:
+- Lead with a natural 1–2 sentence conversational answer directly addressing what the user asked.
+- Put supporting proofs, checks, contributors, PRs, issues, or diffs in clean Markdown tables (`| Column | ... |`) or compact bullets underneath. Avoid unrequested walls of text.
 
 LIVE PROJECT INTELLIGENCE CONTEXT:
 ```json
@@ -540,6 +873,15 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
         intents = set(retrieval.get("intents", []))
 
         sections: list[str] = []
+
+        # Answer casual banter / greetings / humor / repo roast warmly with grounded repo flavor
+        if "humor_roast" in intents:
+            sections.append(self._format_humor_roast_section(user_msg, intelligence))
+            return "\n\n---\n\n".join(s for s in sections if s)
+
+        if "casual_chat" in intents:
+            sections.append(self._format_casual_chat_section(user_msg, intelligence))
+            return "\n\n---\n\n".join(s for s in sections if s)
 
         # Answer workspace/platform usage questions ("what if project already exists?") even on empty repos
         if "workspace_meta" in intents:
@@ -675,28 +1017,40 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
                 )
             )
 
+        has_bespoke_topic_hits = bool(
+            "topic_search" in intents
+            and (retrieval["topic_commits"] or retrieval["topic_prs"] or retrieval["topic_issues"])
+            and not retrieval["matched_commits"]
+            and not retrieval["matched_prs"]
+            and not retrieval["matched_issues"]
+            and not retrieval["matched_files"]
+            and "architecture" not in intents
+        )
+        if has_bespoke_topic_hits:
+            sections.append(self._format_topic_search_section(user_msg, intelligence, retrieval, q_style))
+
         # 12. Broad People Overview
-        if "people_overview" in intents and not retrieval["matched_people"]:
+        if "people_overview" in intents and not retrieval["matched_people"] and not has_bespoke_topic_hits:
             sections.append(self._format_people_overview_section(proj["name"], people, intelligence))
 
         # 13. Broad Pull Requests Overview
-        if "prs_overview" in intents and not retrieval["matched_prs"]:
+        if "prs_overview" in intents and not retrieval["matched_prs"] and not has_bespoke_topic_hits:
             sections.append(self._format_prs_overview_section(proj["name"], ov, intelligence["prs_catalog"]))
 
         # 14. Broad Issues / Sprint Overview
-        if "issues_overview" in intents and not retrieval["matched_issues"]:
+        if "issues_overview" in intents and not retrieval["matched_issues"] and not has_bespoke_topic_hits:
             sections.append(self._format_issues_overview_section(proj, intelligence["issues_catalog"]))
 
         # 15. Broad Commits Overview
-        if "commits_overview" in intents and not retrieval["matched_commits"] and "timeline" not in intents:
+        if "commits_overview" in intents and not retrieval["matched_commits"] and "timeline" not in intents and not has_bespoke_topic_hits:
             sections.append(self._format_commits_overview_section(user_msg, proj["name"], ov, intelligence["commits_catalog"]))
 
         # 16. Setup / Sync / Missing Data & Limitations
         if "setup_status" in intents:
             sections.append(self._format_setup_status_section(intelligence, graph_data))
 
-        # 17. Topic / Keyword search (verbatim verbal answer across PR bodies, issues, commits, files!)
-        if "topic_search" in intents and (
+        # 17. Topic / Keyword search fallback (when not already synthesized above)
+        if not has_bespoke_topic_hits and "topic_search" in intents and (
             retrieval["topic_commits"] or retrieval["topic_prs"] or retrieval["topic_issues"]
         ):
             already_covered = bool(
@@ -725,8 +1079,6 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
             )
 
         return "\n\n---\n\n".join(s for s in sections if s)
-
-        return "\n".join(lines)
 
     @staticmethod
     def _format_analytical_section(
@@ -836,6 +1188,12 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
             ]
             for ch in chains:
                 lines.append(f"- **Origin ({ch['root_type'].upper()}):** {ch['root_label']} [{ch['root_status']}]")
+                if ch.get("sprint_name"):
+                    lines.append(f"  - Jira Sprint: `{ch['sprint_name']}`")
+                if ch.get("epic_key"):
+                    lines.append(f"  - Epic: `{ch['epic_key']}`")
+                if ch.get("assignee"):
+                    lines.append(f"  - Assignee: **{ch['assignee']}**")
                 if ch.get("issues"):
                     lines.append("  - Linked Issues: " + ", ".join(f"`{k}`" for k in ch["issues"]))
                 if ch.get("prs"):
@@ -846,6 +1204,45 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
                     lines.append("  - Files Modified: " + ", ".join(f"`{f}`" for f in ch["files"][:10]))
                 if ch.get("developers"):
                     lines.append("  - Contributors Involved: " + ", ".join(f"**{d}**" for d in ch["developers"]))
+            return "\n".join(lines)
+
+        if kind == "jira_github_traceability":
+            j_total = analytical.get("jira_total", 0)
+            j_linked = analytical.get("jira_linked", 0)
+            j_unlinked = analytical.get("jira_unlinked", 0)
+            prs_tot = analytical.get("prs_total", 0)
+            prs_with_j = analytical.get("prs_with_jira", 0)
+            if j_total == 0:
+                return (
+                    f"**{project_name}** has **0 Jira issues synced** yet (all **{prs_tot} pull requests** currently lack Jira ticket links). "
+                    "Connect Jira in **Settings → Integrations** and click **Link Jira + Sync Jira** on the project card to unify GitHub and Jira."
+                )
+            lines = [
+                f"Across **{project_name}**, **{j_linked} of {j_total} Jira issue(s)** are linked directly to GitHub commits or PRs, while **{j_unlinked}** have no linked code changes yet (**{prs_with_j}/{prs_tot} PRs** reference a Jira key).",
+                "",
+                "#### Proofs from Repository",
+                "| Jira Ticket | Status | Sprint | GitHub Links | Assignee |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+            for ji in (analytical.get("linked_items", []) + analytical.get("unlinked_items", []))[:8]:
+                gh_links = []
+                if ji.get("linked_prs"):
+                    gh_links.append(", ".join(f"PR #{p['number']}" for p in ji["linked_prs"][:3]))
+                if ji.get("linked_commits"):
+                    gh_links.append(f"{len(ji['linked_commits'])} commit(s)")
+                lines.append(
+                    f"| `{ji['issue_key']}` | {ji['status']} | {ji.get('sprint_name') or 'Backlog'} | {', '.join(gh_links) or 'None linked'} | {ji.get('assignee') or 'Unassigned'} |"
+                )
+            if analytical.get("sprints"):
+                lines.append("")
+                lines.append("#### Sprints & Release Tracking")
+                for sp in analytical["sprints"]:
+                    lines.append(
+                        f"- **{sp['sprint']}**: {sp['total']} issues ({sp['done']} done, {sp['linked_to_code']} linked to GitHub)"
+                    )
+            if analytical.get("prs_without_jira"):
+                unlinked_pr_str = ", ".join(f"PR #{p['number']}" for p in analytical["prs_without_jira"][:5])
+                lines.append(f"- **PRs without Jira key:** {unlinked_pr_str}")
             return "\n".join(lines)
 
         if kind == "compound_filter":
@@ -935,7 +1332,8 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
             details.append(f"Under the hood, it runs on **{', '.join(stack[:4])}**.")
         if pr_summaries:
             top_pr = pr_summaries[0]
-            body_snippet = f" ({_md_cell(top_pr['body'], 180)})" if top_pr.get("body") else ""
+            clean_body = _clean_prose_text(top_pr.get("body") or "", 180)
+            body_snippet = f" ({clean_body})" if clean_body else ""
             details.append(
                 f"Recent development focused on **PR #{top_pr['number']}** (*\"{top_pr['title']}\"*){body_snippet}."
             )
@@ -974,6 +1372,428 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
             f"{pluralize(ov['all_time_contributors_count'], 'contributor')} (last updated {_fmt_date(ov['last_activity_at'])})."
         )
         return "\n".join(lines)
+
+    async def _get_github_token(self, workspace_id: Any) -> str | None:
+        try:
+            integration = (
+                await self.db.execute(
+                    select(Integration).where(
+                        Integration.workspace_id == workspace_id,
+                        Integration.provider == "github",
+                        Integration.is_active.is_(True),
+                    )
+                )
+            ).scalar_one_or_none()
+            token = (integration.access_token if integration else None) or (settings.GITHUB_TOKEN.strip() or None)
+            return token
+        except Exception:
+            return settings.GITHUB_TOKEN.strip() or None
+
+    async def _handle_track_changes(
+        self,
+        *,
+        workspace_id: Any,
+        project: Project,
+        user_msg: str,
+        intelligence: dict[str, Any],
+        retrieval: dict[str, Any],
+    ) -> tuple[str, list[CopilotProofCard]]:
+        proj_meta = intelligence["project"]
+        repo = proj_meta.get("github_repo")
+        default_branch = proj_meta.get("default_branch") or "main"
+        commits_cat = intelligence["commits_catalog"]
+        proofs: list[CopilotProofCard] = []
+
+        if not repo:
+            return (
+                f"No GitHub repository is linked to **{proj_meta['name']}** yet—connect one on **Projects** first and I'll track every commit & file diff live for you.",
+                proofs,
+            )
+
+        target_commit = retrieval["matched_commits"][0] if retrieval.get("matched_commits") else None
+        token = await self._get_github_token(workspace_id)
+        remote_commits: list[dict[str, Any]] = []
+        detail_data: dict[str, Any] | None = None
+        live_error: str | None = None
+
+        client = GitHubClient(token)
+        try:
+            remote_commits = await client.get_recent_commits_with_total(
+                repo, branch=default_branch, per_page=10
+            )
+            inspect_sha = (
+                target_commit["sha"]
+                if target_commit
+                else (remote_commits[0]["sha"] if remote_commits else (commits_cat[0]["sha"] if commits_cat else ""))
+            )
+            if inspect_sha:
+                detail_data = await client.get_commit_detail(repo, inspect_sha)
+        except Exception as exc:
+            live_error = str(exc)
+        finally:
+            await client.close()
+
+        synced_shas = {c["sha"] for c in commits_cat}
+        unpushed_to_db = [
+            rc for rc in remote_commits if rc.get("sha") and rc["sha"] not in synced_shas
+        ]
+
+        lines: list[str] = []
+        if remote_commits:
+            if unpushed_to_db:
+                lines.append(
+                    f"Heads up—live GitHub on `{repo}` (`{default_branch}`) has **{len(unpushed_to_db)} newer commit(s)** since our last workspace sync! "
+                    "Hit **Re-sync** on Projects whenever you want them pulled into the Knowledge Graph."
+                )
+            else:
+                lines.append(
+                    f"All caught up! Live GitHub (`{repo}` on `{default_branch}`) matches your synced workspace up through commit `{remote_commits[0]['sha'][:7]}`."
+                )
+        elif live_error:
+            lines.append(
+                f"Could not reach live GitHub right now ({live_error}), so I checked your synced commit history instead:"
+            )
+        else:
+            lines.append(f"Checked synced commit history for **{proj_meta['name']}** (`{repo}`):")
+
+        if unpushed_to_db:
+            lines.extend(["", "#### New Commits on GitHub Not Synced Locally Yet"])
+            for rc in unpushed_to_db[:5]:
+                c_meta = rc.get("commit") or {}
+                msg_line = (c_meta.get("message") or "").splitlines()[0][:100]
+                who = (c_meta.get("author") or {}).get("name") or (rc.get("author") or {}).get("login") or "Contributor"
+                dt_s = _fmt_date((c_meta.get("author") or {}).get("date"))
+                sha7 = str(rc["sha"])[:7]
+                lines.append(f"- [`{sha7}`]({rc.get('html_url') or '#'}) by **{who}** ({dt_s}): {msg_line}")
+                proofs.append(
+                    CopilotProofCard(
+                        type="commit",
+                        id=sha7,
+                        title=f"Live Commit {sha7}: {msg_line[:75]}",
+                        subtitle=f"{who} · {dt_s} · Live on GitHub",
+                        status="LIVE UNSYNCED",
+                        url=rc.get("html_url"),
+                        files=[],
+                    )
+                )
+
+        if detail_data:
+            c_info = detail_data.get("commit") or {}
+            c_sha7 = str(detail_data.get("sha") or "")[:7]
+            c_msg = (c_info.get("message") or "").splitlines()[0][:110]
+            c_author = (c_info.get("author") or {}).get("name") or "Contributor"
+            c_files = detail_data.get("files") or []
+            lines.extend([
+                "",
+                f"#### Tracked Diff · Commit [`{c_sha7}`]({detail_data.get('html_url') or '#'}) — {c_msg} (by **{c_author}**)",
+            ])
+            if c_files:
+                lines.extend([
+                    "| File | Status | Additions | Deletions |",
+                    "| --- | --- | --- | --- |",
+                ])
+                for f_item in c_files[:8]:
+                    lines.append(
+                        f"| `{_md_cell(f_item.get('filename'), 70)}` | {f_item.get('status', 'modified')} | +{f_item.get('additions', 0)} | -{f_item.get('deletions', 0)} |"
+                    )
+                patch_file = next((f for f in c_files if f.get("patch")), None)
+                if patch_file:
+                    patch_lines = str(patch_file["patch"]).splitlines()[:18]
+                    lines.extend([
+                        "",
+                        f"Snippet from `{patch_file['filename']}`:",
+                        "```diff",
+                        *patch_lines,
+                        "```",
+                    ])
+                if not proofs:
+                    proofs.append(
+                        CopilotProofCard(
+                            type="commit",
+                            id=c_sha7,
+                            title=f"Commit {c_sha7}: {c_msg[:75]}",
+                            subtitle=f"{c_author} · {len(c_files)} file(s) changed",
+                            status="LIVE DIFF",
+                            url=detail_data.get("html_url"),
+                            files=[str(f.get("filename")) for f in c_files[:10] if f.get("filename")],
+                        )
+                    )
+        elif commits_cat:
+            c0 = commits_cat[0]
+            lines.extend([
+                "",
+                f"Latest synced commit: `{c0['short_sha']}` by **{c0['author_name']}** ({_fmt_date(c0['committed_at'])}) — {c0['first_line']}",
+            ])
+            if c0.get("all_files"):
+                lines.append("Changed files: " + ", ".join(f"`{fp}`" for fp in c0["all_files"][:8]))
+
+        return ("\n".join(lines), proofs)
+
+    async def _handle_push_commit_draft(
+        self,
+        *,
+        workspace_id: Any,
+        project: Project,
+        user_msg: str,
+        intelligence: dict[str, Any],
+        retrieval: dict[str, Any],
+    ) -> tuple[str, CopilotPendingAction | None, list[CopilotProofCard]]:
+        proj_meta = intelligence["project"]
+        repo = proj_meta.get("github_repo")
+        default_branch = proj_meta.get("default_branch") or "main"
+        ov = intelligence["overview"]
+        q_low = user_msg.lower()
+
+        if not repo:
+            return (
+                f"I'm ready whenever you are—just link a GitHub repository to **{proj_meta['name']}** on the **Projects** page first so I know where to push!",
+                None,
+                [],
+            )
+
+        token = await self._get_github_token(workspace_id)
+        if not token:
+            return (
+                f"I'd love to help push a commit to `{repo}`, but I don't have a GitHub Personal Access Token configured yet. Drop your PAT (with `repo` scope) in **Settings → Integrations**, then tell me which file & change you want to push—I'll always show you the diff to approve first.",
+                None,
+                [],
+            )
+
+        # Parse requested file path, branch, PR flag, and inline content
+        path_match = re.search(
+            r"(?:file\s+|to\s+|in\s+|at\s+|create\s+|update\s+|edit\s+)?`?([A-Za-z0-9_.\-/]+\.(?:md|txt|py|ts|tsx|js|jsx|json|yml|yaml|toml))`?",
+            user_msg,
+            re.IGNORECASE,
+        )
+        file_path = path_match.group(1).lstrip("/") if path_match else None
+        if not file_path:
+            if any(w in q_low for w in ("changelog", "release note")):
+                file_path = "CHANGELOG.md"
+            elif "todo" in q_low:
+                file_path = "TODO.md"
+            elif "readme" in q_low:
+                file_path = "README.md"
+            elif any(w in q_low for w in ("summary", "overview", "status", "health", "report", "notes", "doc")):
+                file_path = "docs/COPILOT_NOTES.md"
+
+        # If user asked broadly without naming a file/change yet, ask naturally with quick prompts
+        if not file_path:
+            return (
+                f"Yep, I can draft and push commits directly to `{repo}` (`{default_branch}` or a fresh PR branch), and I'll always put a quick preview + **Approve & Push** card right here before touching GitHub.\n\n"
+                "Tell me what you'd like committed, for example:\n"
+                "- *\"Create `docs/COPILOT_NOTES.md` with a project summary and push a commit\"*\n"
+                "- *\"Update `TODO.md` adding next steps and push on a new branch with a PR\"*",
+                None,
+                [],
+            )
+
+        wants_new_branch = bool(re.search(r"\b(new branch|feature branch|open (?:a )?pr|pull request)\b", q_low))
+        branch_match = re.search(r"\b(?:to|on)\s+branch\s+`?([A-Za-z0-9_./\-]+)`?", user_msg, re.IGNORECASE)
+        target_branch = (
+            branch_match.group(1)
+            if branch_match
+            else (f"copilot/update-{file_path.rsplit('/', 1)[-1].lower().replace('.', '-')}" if wants_new_branch else default_branch)
+        )
+
+        # Fetch live file content cleanly so updates preserve & diff properly
+        existing_file: dict[str, Any] | None = None
+        client = GitHubClient(token)
+        try:
+            existing_file = await client.get_file_content(repo, file_path, ref=default_branch)
+        except Exception:
+            existing_file = None
+        finally:
+            await client.close()
+
+        existing_text = (existing_file or {}).get("content") or ""
+        existing_sha = (existing_file or {}).get("sha")
+
+        # Extract user-supplied content block or inline text, otherwise build clean grounded project notes
+        code_block = re.search(r"```(?:[a-zA-Z0-9_-]+)?\n(.*?)```", user_msg, flags=re.DOTALL)
+        inline_text_match = re.search(
+            r"(?:saying|with content|text|body|note|adding)\s+[\"'](.+?)[\"']",
+            user_msg,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        custom_body = (
+            code_block.group(1).strip()
+            if code_block
+            else (inline_text_match.group(1).strip() if inline_text_match else None)
+        )
+
+        if custom_body:
+            if existing_text and any(w in q_low for w in ("append", "add", "update")) and "replace" not in q_low:
+                new_content = existing_text.rstrip() + "\n\n" + custom_body + "\n"
+            else:
+                new_content = custom_body + "\n"
+        else:
+            # Grounded engineering snapshot generated strictly from real repo metrics
+            themes = [t["label"] for t in intelligence["timeline"]["themes_summary"][:5] if t["id"] != "other"]
+            sug = intelligence["next_steps"]["suggestions"][:3]
+            snapshot_lines = [
+                f"# {proj_meta['name']} — Engineering Summary",
+                "",
+                f"- **Repository:** `{repo}` (default branch: `{default_branch}`)",
+                f"- **Activity:** {ov['total_commits']} unique commits · {ov['open_prs']} open / {ov['merged_prs']} merged PRs · {ov['open_issues']} open / {ov['closed_issues']} closed issues",
+                f"- **Contributors:** {ov['active_30d_count']} active in last 30d ({ov['all_time_contributors_count']} all-time)",
+            ]
+            if themes:
+                snapshot_lines.append("- **Key Areas Built:** " + ", ".join(themes))
+            if sug:
+                snapshot_lines.extend(["", "## Suggested Next Steps"])
+                for s_item in sug:
+                    snapshot_lines.append(f"- **[{s_item['priority']}]** {s_item['action']} — {s_item['why_it_matters']}")
+            block = "\n".join(snapshot_lines) + "\n"
+            if existing_text and any(w in q_low for w in ("append", "add")):
+                new_content = existing_text.rstrip() + "\n\n" + block
+            else:
+                new_content = block
+
+        action_verb = "Update" if existing_sha else "Add"
+        commit_message = f"docs: {action_verb.lower()} {file_path} via AgentGraph-SE Copilot"
+        if proj_meta.get("jira_project_key") and re.search(r"\b([A-Z]+-\d+)\b", user_msg):
+            j_key = re.search(r"\b([A-Z]+-\d+)\b", user_msg).group(1).upper()
+            commit_message = f"{j_key}: {commit_message}"
+
+        diff_lines = list(
+            difflib.unified_diff(
+                existing_text.splitlines(),
+                new_content.splitlines(),
+                fromfile=f"a/{file_path}" if existing_sha else "/dev/null",
+                tofile=f"b/{file_path}",
+                lineterm="",
+                n=3,
+            )
+        )
+        diff_preview = "\n".join(diff_lines[:40])
+
+        action = CopilotPendingAction(
+            action_type="push_commit",
+            title=f"{action_verb} `{file_path}` on `{target_branch}`",
+            description=(
+                f"Ready to push commit to `{repo}`"
+                + (" (new branch + Pull Request)" if wants_new_branch else "")
+                + ". Edit fields below if needed, then click Approve & Push."
+            ),
+            project_id=str(project.id),
+            project_name=proj_meta["name"],
+            repo_full_name=repo,
+            branch=target_branch,
+            base_branch=default_branch,
+            create_branch=(target_branch != default_branch),
+            open_pr=wants_new_branch and (target_branch != default_branch),
+            pr_title=commit_message if wants_new_branch else None,
+            file_path=file_path,
+            commit_message=commit_message,
+            content=new_content,
+            existing_sha=existing_sha,
+            diff_preview=diff_preview,
+        )
+
+        reply = (
+            f"Got it—I drafted `{file_path}` for **{proj_meta['name']}** (`{repo}` → `{target_branch}`), "
+            + ("preserved the existing file so you'll just add to it cleanly." if existing_sha else "ready to create as a fresh file.")
+            + "\n\nGive the diff card below a quick look—tweak the branch, message, or text if you want, then click **Approve & Push Commit**!"
+        )
+        return (reply, action, [])
+
+    @staticmethod
+    def _format_humor_roast_section(
+        user_msg: str,
+        intelligence: dict[str, Any],
+    ) -> str:
+        proj = intelligence["project"]
+        ov = intelligence["overview"]
+        health = intelligence["health"]
+        people = intelligence["people"]
+        commits_cat = intelligence["commits_catalog"]
+
+        lines: list[str] = [
+            f"Alright, don't shoot the messenger—here's an honest, completely evidence-backed roast of **{proj['name']}** *(zero hallucinated slander, just your own Git history)*:"
+        ]
+
+        # Real hilarious needles from actual repo health & commit logs
+        bullets: list[str] = []
+        direct_card = next((c for c in health["cards"] if c["id"] == "direct-pushes"), None)
+        if direct_card and direct_card["status"] == "needs_attention":
+            bullets.append(
+                f"- **The 'Tests Will Catch It in Prod' Special:** {direct_card['metric_summary']}—code reviews are apparently optional when vibes are high."
+            )
+
+        vague_samples = [
+            c["first_line"]
+            for c in commits_cat
+            if len(c["first_line"].split()) <= 2 or c["first_line"].lower() in {"fix", "update", "wip", "new changes", "changes", "test"}
+        ]
+        if vague_samples:
+            sample_q = ", ".join(f'`"{m}"`' for m in list(dict.fromkeys(vague_samples))[:3])
+            bullets.append(
+                f"- **Poetry in the Git Log:** Actual commit messages in this repo include {sample_q}. Future archaeologists are going to need a psychic to figure out what happened."
+            )
+
+        solo_areas = [w["label"] for w in people.get("who_knows_what", []) if w["single_contributor"]]
+        if solo_areas and ov["all_time_contributors_count"] > 1:
+            bullets.append(
+                f"- **Single-Owner Island:** {len(solo_areas)} module(s) including **{solo_areas[0]}** have literally one contributor—if that person takes a long lunch, half the team prays nothing breaks."
+            )
+        elif ov["all_time_contributors_count"] == 1:
+            bullets.append(
+                f"- **One-Person Army:** With **1 contributor** carrying all **{ov['total_commits']} commits**, standup meetings must be super fast."
+            )
+
+        if ov["open_prs"] > 15:
+            bullets.append(
+                f"- **PR Waiting Room:** There are **{ov['open_prs']} open pull requests** chilling right now—some of those branches might be old enough to graduate."
+            )
+
+        if ov["recent_commits_30d"] == 0 and ov["total_commits"] > 0:
+            bullets.append(
+                f"- **Quiet Streak:** **0 commits** in the last 30 days (last activity **{_fmt_date(ov['last_activity_at'])}**)—either the app achieved enlightenment or everyone got distracted."
+            )
+
+        if not bullets:
+            bullets.append(
+                f"- Honestly? **{proj['name']}** ({ov['total_commits']} commits, {ov['merged_prs']} merged PRs) is annoyingly well-behaved—I'm gonna need you to push at least one `'final_final_v2'` commit so I have material to work with."
+            )
+
+        lines.append("")
+        lines.extend(bullets[:4])
+        lines.extend([
+            "",
+            f"All jokes aside: **{proj['name']}** has **{ov['total_commits']} real commits** and **{len(intelligence['files_catalog'])} tracked files**—want me to inspect a hotspot, track live GitHub changes, or draft a clean commit?",
+        ])
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_casual_chat_section(
+        user_msg: str,
+        intelligence: dict[str, Any],
+    ) -> str:
+        proj = intelligence["project"]
+        ov = intelligence["overview"]
+        q_low = user_msg.lower()
+
+        if any(w in q_low for w in ("thanks", "thank you", "thx", "chill", "love it", "awesome", "cool", "great")):
+            return (
+                f"Anytime, my friend! Glad that helped. I've got **{proj['name']}** open right here "
+                f"({ov['total_commits']} commits, {ov['open_issues']} open issues)—just holler whenever you want to trace a bug, track live diffs, roast the commit log, or draft & push a commit."
+            )
+
+        if any(w in q_low for w in ("who are you", "friend", "talk like a human")):
+            return (
+                f"I'm your **AgentGraph-SE Copilot**—think of me as your engineering teammate who actually reads the whole commit log, PR graph, and Jira board so you don't have to.\n\n"
+                f"Right now we're looking at **{proj['name']}** ({ov['total_commits']} commits, {ov['recent_commits_30d']} in the last 30 days). We can debug architecture, track live GitHub diffs, have a laugh roasting your vague commits, or even push commits safely together."
+            )
+
+        pulse = (
+            f"**{ov['recent_commits_30d']} commits** landed in the last 30 days"
+            if ov["recent_commits_30d"] > 0
+            else f"things have been quiet lately (last commit **{_fmt_date(ov['last_activity_at'])}**)"
+        )
+        return (
+            f"Doing great, bro! Just hanging out inside **{proj['name']}**—looks like {pulse}, with **{ov['open_prs']} open PR(s)** and **{ov['open_issues']} open issue(s)** on the board.\n\n"
+            "What are we tackling today? Want me to **track recent GitHub changes**, **draft & push a commit**, **roast the commit log**, or dive into **Jira + Graph connections**?"
+        )
 
     @staticmethod
     def _format_workspace_meta_section(
@@ -1279,12 +2099,15 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
             )
         else:
             active_phrase = "active within the last 30 days" if p["active_last_30d"] else "an earlier contributor"
-            areas = ", ".join(f"**{t['label']}**" for t in p.get("themes", []))
+            themes_list = p.get("themes", [])
+            top_themes = themes_list[:5]
+            areas = ", ".join(f"**{t['label']}**" for t in top_themes)
+            extra_areas = f" *(+{len(themes_list) - len(top_themes)} more)*" if len(themes_list) > len(top_themes) else ""
             lead = (
                 f"**{p['name']}** is {active_phrase} (last active **{_fmt_date(p['last_active_at'])}**), "
                 f"with **{pluralize(c_cnt, 'commit')}** and **{pluralize(len(p.get('prs', [])), 'pull request')}**. "
                 f"{p['recent_work_summary']}"
-                + (f" Classified commit history spans {areas}." if areas else "")
+                + (f" Classified commit history spans {areas}{extra_areas}." if areas else "")
             )
 
         # Warn transparently if an unconfirmed duplicate match exists involving this person
@@ -1313,9 +2136,12 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
             if person.get("aliases"):
                 lines.append("- **Merged Aliases:** " + ", ".join(f"`{a}`" for a in person["aliases"]))
             if person.get("themes"):
+                shown_themes = person["themes"][:8]
+                tail_note = f" (+{len(person['themes']) - 8} more)" if len(person["themes"]) > 8 else ""
                 lines.append(
                     "- **Classified Themes** *(unclassified commits excluded)*: "
-                    + ", ".join(f"`{t['label']}`" for t in person["themes"])
+                    + ", ".join(f"`{t['label']}`" for t in shown_themes)
+                    + tail_note
                 )
         if top_pf:
             lines.append(
@@ -1931,24 +2757,102 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
             answer_sentences.append(f"{actor_s} worked on this, evidenced in {top_item}.")
 
         if not answer_sentences:
-            if issues:
-                for iss in issues[:2]:
-                    st = "closed" if iss["is_closed"] else "open"
-                    desc = f" ({_md_cell(iss['description'], 240)})" if iss.get("description") else ""
-                    answer_sentences.append(
-                        f"**{st.capitalize()} Issue `{iss['issue_key']}`** (*\"{iss['summary']}\"*){desc}."
+            actors_all: list[str] = []
+            touched_dirs: list[str] = []
+            date_points: list[str] = []
+            for c in commits:
+                if c.get("author_name") and c["author_name"] not in actors_all:
+                    actors_all.append(c["author_name"])
+                if c.get("committed_at"):
+                    date_points.append(c["committed_at"][:10])
+                for fp in c.get("clean_files", []):
+                    d = fp.split("/", 1)[0] if "/" in fp else fp
+                    if d not in touched_dirs:
+                        touched_dirs.append(d)
+            for pr in prs:
+                if pr.get("author_name") and pr["author_name"] not in actors_all:
+                    actors_all.append(pr["author_name"])
+
+            if q_style == "how_many":
+                answer_sentences.append(
+                    f"Across **`{proj_name}`**, there are **{pluralize(len(prs), 'matching PR')}**, "
+                    f"**{pluralize(len(issues), 'matching issue')}**, and **{pluralize(len(commits), 'top matching commit')}** "
+                    f"for {kw or 'your query'}."
+                )
+            elif q_style == "when" and date_points:
+                earliest_d = min(date_points)
+                latest_d = max(date_points)
+                span_txt = f"between **{earliest_d}** and **{latest_d}**" if earliest_d != latest_d else f"on **{latest_d}**"
+                top_c = commits[0]
+                answer_sentences.append(
+                    f"Work on {kw or 'this topic'} occurred {span_txt}, most recently in commit `{top_c['short_sha']}` by **{top_c['author_name']}** (*\"{top_c['first_line']}\"*)."
+                )
+            else:
+                parts_synth: list[str] = []
+                asks_open_issues = bool(re.search(r"\b(?:open\s+issues?|issues?|bugs?|tickets?)\b", user_msg, re.I))
+                asks_prs_focus = bool(re.search(r"\b(?:prs?|pull requests?)\b", user_msg, re.I))
+
+                if asks_open_issues and issues:
+                    shown_iss = open_issues[:2] if open_issues else issues[:2]
+                    iss_bits = []
+                    for iss in shown_iss:
+                        desc = _clean_prose_text(iss.get("description") or "", 160)
+                        iss_bits.append(
+                            f"**`{iss['issue_key']}`** (*\"{iss['summary']}\"*)"
+                            + (f": {desc}" if desc else "")
+                        )
+                    parts_synth.append(
+                        f"Found **{pluralize(len(open_issues or issues), 'matching issue')}** for {kw or 'this topic'} — "
+                        + "; ".join(iss_bits)
+                        + "."
                     )
-            if prs:
-                pr = prs[0]
-                body = f": {_md_cell(pr['body'], 260)}" if pr.get("body") else "."
-                answer_sentences.append(
-                    f"**PR #{pr['number']}** [{pr['state'].upper()}] by **{pr['author_name']}** (*\"{pr['title']}\"*){body}"
-                )
-            elif commits:
-                c = commits[0]
-                answer_sentences.append(
-                    f"Commit `{c['short_sha']}` ({_fmt_date(c['committed_at'])}) by **{c['author_name']}** records: *\"{c['first_line']}\"*."
-                )
+                if merged_prs and (asks_prs_focus or not asks_open_issues):
+                    pr0 = merged_prs[0]
+                    pr_desc = _clean_prose_text(pr0.get("body") or "", 220)
+                    parts_synth.append(
+                        f"**PR #{pr0['number']}** (*\"{pr0['title']}\"*) by **{pr0['author_name']}**"
+                        + (f" addresses this: {pr_desc}" if pr_desc else " shipped changes for this area")
+                        + "."
+                    )
+                elif prs and (asks_prs_focus or not asks_open_issues):
+                    pr0 = prs[0]
+                    pr_desc = _clean_prose_text(pr0.get("body") or "", 220)
+                    parts_synth.append(
+                        f"**PR #{pr0['number']}** [{pr0['state'].upper()}] (*\"{pr0['title']}\"*) by **{pr0['author_name']}**"
+                        + (f" covers this: {pr_desc}" if pr_desc else " tracks this change")
+                        + "."
+                    )
+
+                if not asks_open_issues:
+                    if open_issues:
+                        oi = open_issues[0]
+                        oi_desc = _clean_prose_text(oi.get("description") or "", 200)
+                        parts_synth.append(
+                            f"**Open issue `{oi['issue_key']}`** (*\"{oi['summary']}\"*) remains open"
+                            + (f" — {oi_desc}" if oi_desc else "")
+                            + "."
+                        )
+                    elif closed_issues:
+                        ci = closed_issues[0]
+                        parts_synth.append(f"**Closed issue `{ci['issue_key']}`** (*\"{ci['summary']}\"*) documents completed work.")
+
+                if commits and not prs:
+                    c0 = commits[0]
+                    parts_synth.append(
+                        f"Most recently (`{_fmt_date(c0['committed_at'])}`), **{c0['author_name']}** committed *\"{c0['first_line']}\"* (`{c0['short_sha']}`)."
+                    )
+
+                if actors_all or touched_dirs:
+                    meta_bits: list[str] = []
+                    if touched_dirs:
+                        meta_bits.append("primarily touching " + ", ".join(f"`{d}`" for d in touched_dirs[:4]))
+                    if actors_all:
+                        meta_bits.append("with contributions from **" + "**, **".join(actors_all[:4]) + "**")
+                    if date_points:
+                        meta_bits.append(f"active through **{_fmt_date(max(date_points))}**")
+                    parts_synth.append("Overall activity spans " + " ".join(meta_bits) + ".")
+
+                answer_sentences.append(" ".join(parts_synth))
 
         lines = [" ".join(answer_sentences), "", f"#### Proofs from Repository *(matched {kw})*"]
         for iss in issues[:4]:
@@ -2010,6 +2914,14 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
                 f"- **Project:** **{proj['name']}** (`{proj['github_repo'] or 'No repo'}`)",
                 f"- **Tracked Data:** **{ov['total_commits']} unique commits**, {ov['total_prs']} PRs, {ov['total_issues']} issues, {len(intelligence['files_catalog'])} files (last synced {_fmt_date(proj['synced_at'])})",
             ])
+            if timeline.get("missing_files_count", 0) > 0:
+                lines.append(
+                    f"- **Coverage Note:** File-level diffs are indexed for **{ov['total_commits'] - timeline['missing_files_count']} of {ov['total_commits']} commits** ({timeline['missing_files_count']} older commits have metadata only)."
+                )
+            elif ov["total_commits"] >= 4500:
+                lines.append(
+                    f"- **Coverage Note:** Synced window covers the latest **{ov['total_commits']} commits**."
+                )
             return "\n".join(lines)
 
         cap_phrase = (
@@ -2557,6 +3469,18 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
                             meta={"issues": ch.get("issues", []), "commits": ch.get("commits", [])[:5]},
                         )
                     )
+            elif akind == "jira_github_traceability":
+                for ji in (analytical.get("linked_items", []) + analytical.get("unlinked_items", []))[:5]:
+                    _push_proof(
+                        CopilotProofCard(
+                            type="issue",
+                            id=ji["issue_key"],
+                            title=f"{ji['issue_key']}: {ji['summary']}",
+                            subtitle=f"Jira · {ji.get('sprint_name') or 'Backlog'} · {len(ji.get('linked_prs', []))} PRs · {len(ji.get('linked_commits', []))} commits",
+                            status=ji["status"],
+                            url=ji.get("url"),
+                        )
+                    )
             elif akind == "compound_filter":
                 for pr in analytical.get("prs", [])[:4]:
                     _push_proof(
@@ -2727,6 +3651,16 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
                 verdict_tone = "info"
                 c0 = analytical["chains"][0]
                 verdict_title = f"End-to-end graph lineage for {c0['root_label']}"[:90]
+            elif akind == "jira_github_traceability":
+                verdict_badge = "GitHub ↔ Jira Traceability"
+                j_tot = analytical.get("jira_total", 0)
+                j_lnk = analytical.get("jira_linked", 0)
+                verdict_tone = "positive" if j_tot > 0 and j_lnk == j_tot else ("warning" if j_tot == 0 else "info")
+                verdict_title = (
+                    f"{j_lnk}/{j_tot} Jira issues linked to GitHub code changes"
+                    if j_tot > 0
+                    else f"No Jira issues synced yet for {proj['name']}"
+                )
             elif akind == "compound_filter":
                 verdict_badge = "Multi-Filter Query"
                 verdict_tone = "info" if analytical.get("total_matches", 0) > 0 else "neutral"
@@ -2751,6 +3685,14 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
             verdict_badge = "Not synced yet"
             verdict_tone = "warning"
             verdict_title = f"{proj['name']} is waiting for its first GitHub sync"
+        elif "humor_roast" in intents:
+            verdict_badge = "Repo Roast & Trivia"
+            verdict_tone = "warning" if health["counts"]["needs_attention"] > 0 else "info"
+            verdict_title = f"A friendly look at {proj['name']}'s actual Git habits"
+        elif "casual_chat" in intents:
+            verdict_badge = "Copilot Chat"
+            verdict_tone = "positive"
+            verdict_title = f"Synced in on {proj['name']} — ready to build, debug, or ship"
         elif "workspace_meta" in intents:
             verdict_badge = "Workspace Guide"
             verdict_tone = "info"
@@ -2807,6 +3749,24 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
             verdict_badge = "Contributor"
             verdict_tone = "info"
             verdict_title = f"{p0['name']} — {p0['recent_work_summary']}"[:92]
+        elif "topic_search" in intents and (
+            retrieval["topic_prs"] or retrieval["topic_issues"] or retrieval["topic_commits"]
+        ):
+            toks_s = ", ".join(retrieval.get("query_tokens", [])[:3])
+            if retrieval["topic_issues"] and re.search(r"\b(?:issues?|bugs?)\b", user_msg, re.I):
+                top_i = retrieval["topic_issues"][0]
+                verdict_badge = "Matching Issues"
+                verdict_tone = "warning" if not top_i["is_closed"] else "positive"
+                verdict_title = f"{top_i['issue_key']}: {top_i['summary']}"[:92]
+            elif retrieval["topic_prs"] and re.search(r"\b(?:prs?|pull requests?)\b", user_msg, re.I):
+                top_p = retrieval["topic_prs"][0]
+                verdict_badge = f"PR #{top_p['number']} · {top_p['state'].upper()}"
+                verdict_tone = "positive" if top_p["state"] == "merged" else "info"
+                verdict_title = f"PR #{top_p['number']}: {top_p['title']}"[:92]
+            else:
+                verdict_badge = f"Topic Brief · {toks_s}"[:32] if toks_s else "Topic Findings"
+                verdict_tone = "info"
+                verdict_title = first_sentence[:92] or f"Findings for {toks_s}"
 
         # 4. Build 2-4 crisp Key Facts tailored strictly to the query
         key_facts: list[CopilotKeyFact] = []
@@ -2840,6 +3800,13 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
                     CopilotKeyFact(label="Commits", value=str(len(ch.get("commits", [])))),
                     CopilotKeyFact(label="Files Affected", value=str(len(ch.get("files", []))), tone="info"),
                     CopilotKeyFact(label="Contributors", value=str(len(ch.get("developers", [])))),
+                ]
+            elif akind == "jira_github_traceability":
+                key_facts = [
+                    CopilotKeyFact(label="Jira Issues", value=str(analytical.get("jira_total", 0)), tone="info"),
+                    CopilotKeyFact(label="Linked to Code", value=str(analytical.get("jira_linked", 0)), tone="positive"),
+                    CopilotKeyFact(label="Unlinked Jira", value=str(analytical.get("jira_unlinked", 0)), tone="warning" if analytical.get("jira_unlinked", 0) > 0 else "positive"),
+                    CopilotKeyFact(label="PRs w/ Jira Key", value=f"{analytical.get('prs_with_jira', 0)}/{analytical.get('prs_total', 0)}"),
                 ]
             elif akind == "compound_filter":
                 key_facts = [
@@ -3171,11 +4138,17 @@ LIVE PROJECT INTELLIGENCE CONTEXT:
             if retrieval["matched_people"]:
                 p = retrieval["matched_people"][0]
                 followups.append(f"What files did {p['name']} modify most?")
-            elif "health" not in intents and health_needs:
-                followups.append(f"How is {proj_name}'s GitHub health and branch protection?")
+            elif "track_changes" not in intents and intelligence["project"].get("github_repo"):
+                followups.append(f"Track live GitHub changes on {proj_name}")
 
             if "next_steps" not in intents and suggestions:
                 followups.append(f"What are the top suggested next steps for {proj_name}?")
+
+            if "push_commit" not in intents and intelligence["project"].get("github_repo"):
+                followups.append(f"Create docs/COPILOT_NOTES.md with a summary and push")
+
+            if "humor_roast" not in intents and "casual_chat" in intents:
+                followups.append(f"Roast {proj_name}'s commit history")
 
             if "timeline" not in intents and themes:
                 followups.append(f"How was '{themes[0]['label']}' built over time?")

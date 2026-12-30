@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import calendar
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime, timedelta, timezone
 from itertools import combinations
 import json
 import math
 import re
+import time
 from typing import Any
 
 from sqlalchemy import select
@@ -58,6 +59,24 @@ logger = get_logger(__name__)
 SHA_TOKEN_RE = re.compile(r"\b([0-9a-f]{6,40})\b", re.IGNORECASE)
 PR_EXPLICIT_RE = re.compile(r"(?:pull\s+request|pr)\s*#?\s*(\d+)\b", re.IGNORECASE)
 ISSUE_EXPLICIT_RE = re.compile(r"(?:issue|bug|ticket|task)\s*#?\s*(\d+)\b", re.IGNORECASE)
+
+_INTELLIGENCE_CACHE_MAX = 8
+_INTELLIGENCE_CACHE_TTL_SEC = 120.0
+_LIVE_GITHUB_CACHE_TTL_SEC = 60.0
+_INTELLIGENCE_CACHE: OrderedDict[str, tuple[float, tuple[Any, ...], dict[str, Any]]] = OrderedDict()
+_LIVE_GITHUB_CACHE: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+
+
+def invalidate_project_intelligence_cache(project_id: Any = None) -> None:
+    """Evict cached ProjectIntelligence and live GitHub health snapshots after mutations."""
+    if project_id is None:
+        _INTELLIGENCE_CACHE.clear()
+        _LIVE_GITHUB_CACHE.clear()
+        return
+    prefix = f"{project_id}:"
+    for cache in (_INTELLIGENCE_CACHE, _LIVE_GITHUB_CACHE):
+        for key in [k for k in cache.keys() if k.startswith(prefix)]:
+            cache.pop(key, None)
 HASH_NUM_RE = re.compile(r"#(\d+)\b")
 JIRA_KEY_RE = re.compile(r"\b([A-Z]{2,10}-\d+)\b", re.IGNORECASE)
 YEAR_MONTH_RE = re.compile(r"\b(20\d{2})[-/](0?[1-9]|1[0-2])\b")
@@ -148,6 +167,25 @@ FOLLOWUP_CUES_RE = re.compile(
     r"which files did|what files did)\b",
     re.IGNORECASE,
 )
+PROJECT_REFERENTIAL_PHRASE_RE = re.compile(
+    r"\b(?:this|that|the|your|our)\s+"
+    r"(?:project|proejct|projct|projet|porject|repo|repository|repostory|repositry|codebase|app|application|system|workspace)\b",
+    re.IGNORECASE,
+)
+_TYPO_NORMALIZATIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:proejct|projct|projet|porject|proeject)\b", re.IGNORECASE), "project"),
+    (re.compile(r"\b(?:repostory|repositry|reposotry)\b", re.IGNORECASE), "repository"),
+    (re.compile(r"\b(?:contirbutor|contributer)\b", re.IGNORECASE), "contributor"),
+    (re.compile(r"\b(?:knoledge|knowlege)\b", re.IGNORECASE), "knowledge"),
+    (re.compile(r"\b(?:summry|sumary)\b", re.IGNORECASE), "summary"),
+)
+
+
+def _normalize_query_typos(text: str) -> str:
+    out = text
+    for pat, repl in _TYPO_NORMALIZATIONS:
+        out = pat.sub(repl, out)
+    return out
 
 
 def dedup_commits(commits: list[Any]) -> list[Any]:
@@ -242,8 +280,10 @@ def _build_unified_issues(
             "url": getattr(iss, "url", None),
             "assignee": getattr(iss, "assignee", None),
             "reporter": getattr(iss, "reporter", None),
-            "sprint_name": None,
-            "story_points": None,
+            "sprint_name": getattr(iss, "sprint_name", None),
+            "epic_key": getattr(iss, "epic_key", None),
+            "epic_summary": getattr(iss, "epic_summary", None),
+            "story_points": getattr(iss, "story_points", None),
             "is_closed": bool(getattr(iss, "is_closed", False)),
             "created_at": (
                 _ensure_utc(iss.created_at).isoformat()
@@ -638,6 +678,7 @@ def assemble_project_intelligence(
         cached_theme_labels=cached_theme_labels,
         ai_model_used=ai_model_used,
         now=ref_now,
+        identities=identities,
     )
     people = build_project_people(
         project_id=project_id,
@@ -649,6 +690,8 @@ def assemble_project_intelligence(
         identity_matches=identity_matches,
         cached_theme_labels=cached_theme_labels,
         now=ref_now,
+        identities=identities,
+        timeline=timeline,
     )
     health = build_github_health(
         project_id=project_id,
@@ -684,6 +727,8 @@ def assemble_project_intelligence(
         identity_matches=identity_matches,
         cached_theme_labels=cached_theme_labels,
         now=ref_now,
+        identities=identities,
+        timeline=timeline,
     )
 
     timeline_commit_by_sha: dict[str, tuple[dict[str, Any], str, str]] = {}
@@ -755,6 +800,10 @@ def assemble_project_intelligence(
         )
 
     commits_by_sha = {c["sha"]: c for c in commits_catalog}
+    commits_by_pr_number: dict[int, list[str]] = defaultdict(list)
+    for c_cat in commits_catalog:
+        for pr_num in c_cat.get("linked_pr_numbers", []):
+            commits_by_pr_number[int(pr_num)].append(c_cat["sha"])
 
     person_by_handle: dict[str, dict[str, Any]] = {}
     for p in identities["all_contributors"]:
@@ -773,19 +822,26 @@ def assemble_project_intelligence(
         raw_author = (getattr(pr, "author", None) or "").strip()
         resolved_p = person_by_handle.get(raw_author.lower())
         pr_shas: list[str] = []
+        pr_shas_seen: set[str] = set()
         if getattr(pr, "commit_shas", None):
             try:
                 parsed_shas = json.loads(pr.commit_shas)
                 if isinstance(parsed_shas, list):
-                    pr_shas = [str(s) for s in parsed_shas if s]
+                    for s in parsed_shas:
+                        ss = str(s)
+                        if ss and ss not in pr_shas_seen:
+                            pr_shas_seen.add(ss)
+                            pr_shas.append(ss)
             except Exception:
                 pass
-        if getattr(pr, "merge_commit_sha", None) and pr.merge_commit_sha not in pr_shas:
+        if getattr(pr, "merge_commit_sha", None) and pr.merge_commit_sha not in pr_shas_seen:
+            pr_shas_seen.add(pr.merge_commit_sha)
             pr_shas.append(pr.merge_commit_sha)
 
-        for c_cat in commits_catalog:
-            if pr.number in c_cat.get("linked_pr_numbers", []) and c_cat["sha"] not in pr_shas:
-                pr_shas.append(c_cat["sha"])
+        for sha in commits_by_pr_number.get(pr.number, ()):
+            if sha not in pr_shas_seen:
+                pr_shas_seen.add(sha)
+                pr_shas.append(sha)
 
         pr_files: list[str] = []
         seen_files: set[str] = set()
@@ -802,10 +858,10 @@ def assemble_project_intelligence(
                         seen_files.add(fp)
                         pr_files.append(fp)
 
-        pr_text = f"{pr.title or ''} {getattr(pr, 'body', '') or ''}"
+        pr_text = f"{pr.title or ''} {getattr(pr, 'body', '') or ''} {getattr(pr, 'head_branch', '') or ''}"
         linked_issue_keys = sorted(
             {m.upper() for m in JIRA_KEY_RE.findall(pr_text)}
-            | {f"#{n}" for n in HASH_NUM_RE.findall(pr_text) if int(n) != pr.number}
+            | {f"#{n}" for n in HASH_NUM_RE.findall(f"{pr.title or ''} {getattr(pr, 'body', '') or ''}") if int(n) != pr.number}
         )
 
         prs_catalog.append(
@@ -1021,26 +1077,95 @@ async def load_and_build_project_intelligence(
         except Exception as exc:
             logger.debug("Skipping timeline cache read in copilot: %s", exc)
 
+    commit_files_sig = sum(1 for c in unique_commits if c.changed_files)
+    pr_review_sig = sum(int(getattr(pr, "review_count", 0) or 0) for pr in prs)
+    identity_sig = tuple(
+        sorted(
+            (
+                str(getattr(m, "source_key", "")),
+                str(getattr(m, "target_key", "")),
+                str(getattr(m, "status", "")),
+            )
+            for m in identity_matches
+        )
+    )
+    decision_sig = tuple(
+        sorted(
+            (
+                str(getattr(d, "suggestion_id", "")),
+                str(getattr(d, "status", "")),
+            )
+            for d in decisions
+        )
+    )
+    job_sig = (
+        (
+            str(latest_job.id),
+            str(latest_job.status),
+            latest_job.updated_at.isoformat() if getattr(latest_job, "updated_at", None) else "",
+        )
+        if latest_job
+        else None
+    )
+    synced_sig = project.synced_at.isoformat() if getattr(project, "synced_at", None) else ""
+    state_sig = (
+        synced_sig,
+        len(unique_commits),
+        commit_files_sig,
+        len(prs),
+        pr_review_sig,
+        len(issues),
+        len(jira_issues),
+        identity_sig,
+        decision_sig,
+        job_sig,
+        ai_model_used or "",
+        str(workspace_id or ""),
+    )
+    cache_key = f"{pid}:{int(bool(include_live_github))}"
+    now_mono = time.monotonic()
+    if now is None:
+        cached_entry = _INTELLIGENCE_CACHE.get(cache_key)
+        if (
+            cached_entry is not None
+            and (now_mono - cached_entry[0]) < _INTELLIGENCE_CACHE_TTL_SEC
+            and cached_entry[1] == state_sig
+        ):
+            _INTELLIGENCE_CACHE.move_to_end(cache_key)
+            return cached_entry[2]
+
     live_github: dict[str, Any] = {}
     if include_live_github and project.github_repo_full_name and workspace_id:
-        try:
-            from app.api.v1.endpoints.graph import _collect_live_github_health_data
+        live_cache_key = f"{pid}:{workspace_id}:{synced_sig}"
+        cached_live = _LIVE_GITHUB_CACHE.get(live_cache_key) if now is None else None
+        if cached_live is not None and (now_mono - cached_live[0]) < _LIVE_GITHUB_CACHE_TTL_SEC:
+            _LIVE_GITHUB_CACHE.move_to_end(live_cache_key)
+            live_github = cached_live[1]
+        else:
+            try:
+                from app.api.v1.endpoints.graph import _collect_live_github_health_data
 
-            live_github = await asyncio.wait_for(
-                _collect_live_github_health_data(
-                    db, project, workspace_id, list(commits), list(prs)
-                ),
-                timeout=4.5,
-            )
-        except Exception as exc:
-            logger.warning("Copilot live GitHub health probe skipped (%s): %s", project.name, exc)
-            live_github = {
-                "missing_notes": [
-                    "Live GitHub API check timed out or failed; showing offline synced telemetry."
-                ]
-            }
+                live_github = await asyncio.wait_for(
+                    _collect_live_github_health_data(
+                        db, project, workspace_id, list(commits), list(prs)
+                    ),
+                    timeout=4.5,
+                )
+                if live_github and not any(
+                    "timed out" in str(n).lower() for n in live_github.get("missing_notes", [])
+                ):
+                    _LIVE_GITHUB_CACHE[live_cache_key] = (time.monotonic(), live_github)
+                    while len(_LIVE_GITHUB_CACHE) > _INTELLIGENCE_CACHE_MAX * 2:
+                        _LIVE_GITHUB_CACHE.popitem(last=False)
+            except Exception as exc:
+                logger.warning("Copilot live GitHub health probe skipped (%s): %s", project.name, exc)
+                live_github = {
+                    "missing_notes": [
+                        "Live GitHub API check timed out or failed; showing offline synced telemetry."
+                    ]
+                }
 
-    return assemble_project_intelligence(
+    assembled = assemble_project_intelligence(
         project=project,
         commits=unique_commits,
         prs=list(prs),
@@ -1054,20 +1179,36 @@ async def load_and_build_project_intelligence(
         live_github=live_github,
         now=now,
     )
+    if now is None:
+        _INTELLIGENCE_CACHE[cache_key] = (time.monotonic(), state_sig, assembled)
+        while len(_INTELLIGENCE_CACHE) > _INTELLIGENCE_CACHE_MAX:
+            _INTELLIGENCE_CACHE.popitem(last=False)
+    return assembled
 
 
 def _extract_followup_entity_hint(
     query: str,
     history: list[Any] | None,
 ) -> str:
-    """Resolve pronoun/follow-up references from the last few conversation turns."""
+    """Resolve pronoun/follow-up references from prior user turns without scraping broad project queries."""
     if not history or not FOLLOWUP_CUES_RE.search(query):
         return ""
+    if PROJECT_REFERENTIAL_PHRASE_RE.search(query):
+        return ""
+    # Only carry forward user-supplied entity references and crisp entity tags from last assistant turn
     recent_texts: list[str] = []
     for msg in history[-4:]:
+        role = getattr(msg, "role", None) or (msg.get("role") if isinstance(msg, dict) else "user")
         content = getattr(msg, "content", None) or (msg.get("content") if isinstance(msg, dict) else "")
-        if content:
+        if not content:
+            continue
+        if role == "user":
             recent_texts.append(content)
+        else:
+            # Take only the opening sentence of assistant response so tables/lists don't pollute entity lookup
+            first_line = content.strip().splitlines()[0][:180]
+            if first_line:
+                recent_texts.append(first_line)
     return "\n".join(recent_texts)
 
 
@@ -1132,7 +1273,8 @@ def retrieve_query_context(
     Search all unified project catalogs for entities, dates, files, themes, people,
     health checks, next steps, and explorer neighbors relevant to `query`.
     """
-    q = (query or "").strip()
+    q_raw = (query or "").strip()
+    q = _normalize_query_typos(q_raw)
     q_lower = q.lower()
     ref_now = _ensure_utc(datetime.fromisoformat(intelligence["generated_at"]))
     followup_hint = _extract_followup_entity_hint(q, conversation_history)
@@ -1231,12 +1373,48 @@ def retrieve_query_context(
                 if iss and iss["issue_key"] not in seen_issue_keys:
                     seen_issue_keys.add(iss["issue_key"])
                     matched_issues.append(iss)
+        t_low = text.lower()
+        for sp_name in sorted(
+            {i["sprint_name"] for i in issues_cat if i.get("sprint_name")},
+            key=len,
+            reverse=True,
+        ):
+            sp_low = sp_name.strip().lower()
+            candidates = [sp_low]
+            if sp_low.startswith("release ") and len(sp_low.removeprefix("release ").strip()) >= 3:
+                candidates.append(sp_low.removeprefix("release ").strip())
+            if any(
+                re.search(rf"(?<![a-z0-9.]){re.escape(cand)}(?![a-z0-9.])", t_low)
+                for cand in candidates
+            ):
+                sp_issues = [i for i in issues_cat if (i.get("sprint_name") or "").lower() == sp_low]
+                sp_issues.sort(key=lambda i: (1 if i.get("is_closed") else 0))
+                for iss in sp_issues[:12]:
+                    if iss["issue_key"] not in seen_issue_keys:
+                        seen_issue_keys.add(iss["issue_key"])
+                        matched_issues.append(iss)
 
     _match_issues_in_text(q)
     if not matched_issues and followup_hint:
         _match_issues_in_text(followup_hint)
 
-    # 4. Person matches (name, login, aliases, distinctive token >= 4 chars)
+    # 4. Person matches (name, login, aliases, distinctive non-project tokens >= 4 chars)
+    proj_name_tokens = {
+        tok
+        for tok in re.split(r"[^a-z0-9]+", (intelligence["project"]["name"] or "").lower())
+        if len(tok) >= 3
+    }
+    _person_noise_tokens = {
+        "improvements", "improvement", "github", "maintainer", "admin", "team",
+        "bot", "dev", "user", "author", "opensource", "official",
+        "commit", "commits", "pull", "request", "requests", "issue", "issues",
+        "jira", "sprint", "sprints", "file", "files", "branch", "branches",
+        "review", "reviews", "health", "timeline", "overview", "project",
+        "projects", "repo", "repository", "summary", "metrics", "count",
+        "counts", "total", "work", "worked", "working", "progress", "status",
+        "history", "change", "changes", "changed", "code", "graph", "node",
+        "edge", "next", "step", "steps", "test", "tests", "main", "master",
+    } | proj_name_tokens
     matched_people: list[dict[str, Any]] = []
     seen_pids: set[str] = set()
     for p in people_cards:
@@ -1246,13 +1424,17 @@ def retrieve_query_context(
         score = 0
         for alias in names:
             al_low = alias.strip().lower()
-            if not al_low or len(al_low) < 2:
+            if not al_low or len(al_low) < 2 or al_low in _person_noise_tokens:
                 continue
             if re.search(rf"(?<![a-z0-9]){re.escape(al_low)}(?![a-z0-9])", q_lower):
                 score = max(score, 10)
             else:
                 for tok in re.split(r"[^a-z0-9]+", al_low):
-                    if len(tok) >= 4 and re.search(rf"\b{re.escape(tok)}\b", q_lower):
+                    if (
+                        len(tok) >= 4
+                        and tok not in _person_noise_tokens
+                        and re.search(rf"\b{re.escape(tok)}\b", q_lower)
+                    ):
                         score = max(score, 5)
         if score == 0 and followup_hint:
             for alias in names:
@@ -1264,37 +1446,76 @@ def retrieve_query_context(
             matched_people.append({**p, "_match_score": score})
     matched_people.sort(key=lambda x: -x["_match_score"])
 
-    # 5. Theme matches
-    matched_themes: list[dict[str, Any]] = []
+    # 5. Theme matches (whole-word, non-generic tokens; exclude words inside explicit file tokens)
+    _theme_generic_words = {
+        "module", "service", "feature", "system", "update", "changes", "refactor",
+        "support", "fix", "fixes", "add", "added", "docs", "chore", "build",
+        "test", "tests", "cleanup", "review", "sync", "link", "data", "page",
+        "view", "mode", "api", "app", "new", "pr", "issue", "file", "files",
+    }
+    explicit_dot_slash = {
+        tok.lower().strip("`'\".,:;!?()")
+        for tok in re.findall(r"[a-zA-Z0-9_./\\-]{4,}", combined_search_text)
+        if "." in tok or "/" in tok
+    }
+    theme_search_str = q_lower
+    for ftok in explicit_dot_slash:
+        theme_search_str = theme_search_str.replace(ftok, " ")
+    q_theme_words = set(re.findall(r"[a-z0-9]+", theme_search_str))
+
+    scored_theme_hits: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
     seen_tids: set[str] = set()
     for ts in themes_summary:
         tid = ts["id"]
         label = ts["label"]
         t_low = label.lower()
         t_tokens = _tokenize_query(label)
-        overlap = sum(1 for t in t_tokens if t in q_lower)
-        explicit_other = tid == "other" and ("other" in q_lower or "unclassified" in q_lower)
-        if t_low in q_lower or (t_tokens and overlap == len(t_tokens)) or overlap >= 1 or explicit_other:
-            if tid not in seen_tids:
-                seen_tids.add(tid)
-                period_occurrences = []
-                for item in intelligence["timeline"].get("items", []):
-                    if item.get("kind") != "period":
-                        continue
-                    for card in item.get("themes", []):
-                        if card["theme_id"] == tid:
-                            period_occurrences.append({"period": item["label"], **card})
-                wkw = next((w for w in who_knows if w["theme_id"] == tid), None)
-                matched_themes.append(
-                    {
-                        "theme_id": tid,
-                        "label": label,
-                        "commit_count": ts["commit_count"],
-                        "occurrences": period_occurrences,
-                        "contributors": wkw["people"] if wkw else [],
-                        "single_contributor": wkw["single_contributor"] if wkw else False,
-                    }
-                )
+        meaningful_t = [t for t in t_tokens if len(t) >= 3 and t not in _theme_generic_words]
+        matched_words = [t for t in t_tokens if t in q_theme_words]
+        matched_meaningful = [t for t in meaningful_t if t in q_theme_words]
+        exact_phrase = bool(re.search(rf"(?<![a-z0-9]){re.escape(t_low)}(?![a-z0-9])", theme_search_str))
+        all_tokens_match = bool(t_tokens) and len(matched_words) == len(t_tokens)
+        explicit_other = tid == "other" and ("other" in q_theme_words or "unclassified" in q_theme_words)
+
+        is_hit = bool(
+            exact_phrase
+            or explicit_other
+            or (meaningful_t and all_tokens_match)
+            or len(matched_meaningful) >= 2
+            or (len(matched_meaningful) == 1 and len(matched_meaningful[0]) >= 4 and (len(meaningful_t) <= 2 or not tid.startswith("pr-")))
+        )
+        if is_hit and tid not in seen_tids:
+            seen_tids.add(tid)
+            rank_key = (
+                1 if exact_phrase or explicit_other else 0,
+                len(matched_meaningful),
+                int(ts.get("commit_count") or 0),
+            )
+            scored_theme_hits.append((rank_key, ts))
+
+    scored_theme_hits.sort(key=lambda pair: pair[0], reverse=True)
+    matched_themes: list[dict[str, Any]] = []
+    for _, ts in scored_theme_hits[:6]:
+        tid = ts["id"]
+        label = ts["label"]
+        period_occurrences = []
+        for item in intelligence["timeline"].get("items", []):
+            if item.get("kind") != "period":
+                continue
+            for card in item.get("themes", []):
+                if card["theme_id"] == tid:
+                    period_occurrences.append({"period": item["label"], **card})
+        wkw = next((w for w in who_knows if w["theme_id"] == tid), None)
+        matched_themes.append(
+            {
+                "theme_id": tid,
+                "label": label,
+                "commit_count": ts["commit_count"],
+                "occurrences": period_occurrences,
+                "contributors": wkw["people"] if wkw else [],
+                "single_contributor": wkw["single_contributor"] if wkw else False,
+            }
+        )
 
     # 6. File / Directory matches across ALL commits
     generic_stem_words = {
@@ -1302,19 +1523,25 @@ def retrieve_query_context(
         "config", "auth", "user", "users", "page", "layout", "utils", "types", "store",
         "model", "models", "route", "routes", "health", "overview", "timeline", "people",
     }
+    _explicit_file_path_re = re.compile(
+        r"^(?:[a-z0-9_.\-]+/)+[a-z0-9_.\-]+$|^[^/\s]+\.[a-z0-9]{1,8}$",
+        re.IGNORECASE,
+    )
     matched_files: list[dict[str, Any]] = []
     seen_fpaths: set[str] = set()
-    file_like_tokens = [
-        tok for tok in re.findall(r"[a-zA-Z0-9_./\\-]{3,}", combined_search_text)
+    file_like_tokens: list[str] = []
+    for raw_tok in re.findall(r"[a-zA-Z0-9_./\\-]{3,}", combined_search_text):
+        cleaned_tok = raw_tok.strip("`'\".,:;!?()")
+        if len(cleaned_tok) < 3 or cleaned_tok.lower() in STOPWORDS:
+            continue
         if (
-            "." in tok
-            or "/" in tok
-            or "_" in tok
-            or "-" in tok
-            or any(ch.isupper() for ch in tok[1:])
-        )
-        and tok.lower() not in STOPWORDS
-    ]
+            "." in cleaned_tok
+            or "/" in cleaned_tok
+            or "_" in cleaned_tok
+            or "-" in cleaned_tok
+            or any(ch.isupper() for ch in cleaned_tok[1:])
+        ):
+            file_like_tokens.append(cleaned_tok)
     for f_entry in files_cat + noise_files_cat:
         path_l = f_entry["path"].lower()
         base_l = f_entry["basename"].lower()
@@ -1423,8 +1650,18 @@ def retrieve_query_context(
                 expanded_terms.append(syn)
     search_tokens = base_tokens
 
-    # Tier 1: IDF-weighted exact token search across large commit, PR, and issue histories
+    # Tier 1: IDF-weighted exact + stem token search across large commit, PR, and issue histories
     if search_tokens:
+        def _token_forms(tok: str) -> tuple[str, ...]:
+            forms = [tok]
+            if len(tok) >= 6:
+                for suf in ("ing", "ies", "ied", "ed", "es", "s"):
+                    if tok.endswith(suf) and len(tok) - len(suf) >= 4:
+                        forms.append(tok[: -len(suf)] + ("y" if suf in ("ies", "ied") else ""))
+                        break
+            return tuple(dict.fromkeys(forms))
+
+        token_forms = {t: _token_forms(t) for t in search_tokens}
         commit_hays = [
             " ".join([c["message"], c["theme_label"], *c["all_files"][:30]]).lower()
             for c in commits_cat
@@ -1432,15 +1669,17 @@ def retrieve_query_context(
         n_docs = max(len(commit_hays), 1)
         idf: dict[str, float] = {}
         for t in search_tokens:
-            df = sum(1 for h in commit_hays if t in h)
+            forms = token_forms[t]
+            df = sum(1 for h in commit_hays if any(f in h for f in forms))
             idf[t] = math.log((n_docs + 1.0) / (df + 0.5)) + 1.0
 
         for c, hay in zip(commits_cat, commit_hays):
             file_str = " ".join(c["all_files"][:30]).lower()
             score = 0.0
             for t in search_tokens:
-                if t in hay:
-                    score += idf[t] * (1.6 if t in file_str else 1.0)
+                forms = token_forms[t]
+                if any(f in hay for f in forms):
+                    score += idf[t] * (1.6 if any(f in file_str for f in forms) else 1.0)
             if score > 0 and c["sha"] not in seen_shas:
                 scored_commits.append((int(round(score * 10)), c))
         scored_commits.sort(key=lambda pair: pair[0], reverse=True)
@@ -1450,17 +1689,26 @@ def retrieve_query_context(
             file_str = " ".join(pr.get("changed_files", [])[:25]).lower()
             score = 0.0
             for t in search_tokens:
-                if t in title_body:
+                forms = token_forms[t]
+                if any(f in title_body for f in forms):
                     score += idf.get(t, 1.5) * 1.8
-                elif t in file_str:
+                elif any(f in file_str for f in forms):
                     score += idf.get(t, 1.5) * 1.2
             if score > 0 and pr["number"] not in seen_pr_nums:
                 scored_prs.append((int(round(score * 10)), pr))
         scored_prs.sort(key=lambda pair: pair[0], reverse=True)
 
         for iss in issues_cat:
-            hay = f"{iss['issue_key']} {iss['summary']} {iss.get('description') or ''} {iss['status']}".lower()
-            score = sum(idf.get(t, 1.5) * (1.8 if t in iss["summary"].lower() else 1.0) for t in search_tokens if t in hay)
+            hay = (
+                f"{iss['issue_key']} {iss['summary']} {iss.get('description') or ''} "
+                f"{iss['status']} {iss.get('sprint_name') or ''} "
+                f"{iss.get('epic_key') or ''} {iss.get('assignee') or ''}"
+            ).lower()
+            score = sum(
+                idf.get(t, 1.5) * (1.8 if any(f in iss["summary"].lower() for f in token_forms[t]) else 1.0)
+                for t in search_tokens
+                if any(f in hay for f in token_forms[t])
+            )
             if score > 0 and iss["issue_key"] not in seen_issue_keys:
                 scored_issues.append((int(round(score * 10)), iss))
         scored_issues.sort(key=lambda pair: pair[0], reverse=True)
@@ -1483,7 +1731,11 @@ def retrieve_query_context(
         scored_prs.sort(key=lambda pair: pair[0], reverse=True)
 
         for iss in issues_cat:
-            hay = f"{iss['issue_key']} {iss['summary']} {iss.get('description') or ''} {iss['status']}".lower()
+            hay = (
+                f"{iss['issue_key']} {iss['summary']} {iss.get('description') or ''} "
+                f"{iss['status']} {iss.get('sprint_name') or ''} "
+                f"{iss.get('epic_key') or ''} {iss.get('assignee') or ''}"
+            ).lower()
             hits = sum(1 for t in synonym_only if t in hay)
             if hits > 0 and iss["issue_key"] not in seen_issue_keys:
                 scored_issues.append((hits, iss))
@@ -1525,10 +1777,26 @@ def retrieve_query_context(
         or matched_dirs
     )
 
-    asks_outsider_brief = bool(
+    unmatched_explicit_file = bool(
+        not matched_files
+        and any(_explicit_file_path_re.match(ft) and len(ft) >= 4 for ft in file_like_tokens)
+    )
+    asks_runtime_secret = bool(
         re.search(
+            r"\b(password|passwd|secret(?:s| key)?|api[- ]?key|private[- ]?key|credentials?|database password|aws .*key|\.env)\b",
+            q_lower,
+        )
+    )
+
+    asks_outsider_brief = bool(
+        not unmatched_explicit_file
+        and not asks_runtime_secret
+        and re.search(
             r"\b("
-            r"what does .* do|what is .* about|what'?s .* about|what (?:this|the) (?:project|repo|app) (?:is )?about|"
+            r"what does (?:this|the|your|our|" + re.escape((intelligence["project"]["name"] or "project").lower()) + r"|project|repo|repository|app|system|service) do|"
+            r"what is (?:this|the|" + re.escape((intelligence["project"]["name"] or "project").lower()) + r"|project|repo) about|"
+            r"what'?s (?:this|the|" + re.escape((intelligence["project"]["name"] or "project").lower()) + r"|project|repo) about|"
+            r"what (?:this|the) (?:project|repo|app) (?:is )?about|"
             r"what it is about|what are (?:they|we) building|"
             r"tell me about (?:this|the) (?:project|repo|app)|explain (?:this|the) (?:project|repo|app)|"
             r"introduce|someone from outside|somebody from outside|outsider|non[- ]?technical|plain english|simple words|"
@@ -1565,8 +1833,13 @@ def retrieve_query_context(
         intents.append("issue_lookup")
     if matched_people:
         intents.append("person_lookup")
-    if matched_themes:
+    if matched_themes and not (
+        (asks_runtime_secret or (unmatched_explicit_file and not has_specific_entity))
+        and not (matched_commits or matched_prs or matched_issues)
+    ):
         intents.append("theme_lookup")
+    elif (asks_runtime_secret or (unmatched_explicit_file and not (matched_commits or matched_prs or matched_issues))):
+        matched_themes = []
     if matched_files or matched_dirs or re.search(
         r"\b(hotspots?|most changed files?|frequently changed|most modified|which files?|what files?)\b",
         q_lower,
@@ -1597,7 +1870,8 @@ def retrieve_query_context(
             r"\b("
             r"next steps?|work on next|working on next|do next|tackle next|focus on|what next|"
             r"what should we (?:do|work|fix|focus|build|tackle)|where should we start|what to fix|"
-            r"recommend\w*|suggest\w*|action items?|priorit\w*|improve(?:ments?)?|"
+            r"recommend\w*|suggest\w*|action items?|priorities|prioritiz\w*|"
+            r"(?:top|highest|first|main|our)\s+priority|improve(?:ments?)?|"
             r"bus factor|single contributor|what needs attention|roadmap|what'?s pending|pending work"
             r")\b",
             q_lower,
@@ -1641,7 +1915,12 @@ def retrieve_query_context(
             q_lower,
         )
     )
-    if asks_vitality_readiness and not asks_health and "architecture" not in intents:
+    if (
+        asks_vitality_readiness
+        and not asks_health
+        and "architecture" not in intents
+        and not re.search(r"\b(jira|sprints?|trace\w*)\b", q_lower)
+    ):
         intents.append("vitality_readiness")
 
     if re.search(
@@ -1655,30 +1934,124 @@ def retrieve_query_context(
     ):
         intents.append("graph")
 
+    is_unmatched_boundary = bool(
+        asks_runtime_secret
+        or (unmatched_explicit_file and not has_specific_entity)
+    )
+
     asks_broad_people = bool(
-        re.search(
-            r"\b(contributors?|developers?|team|expertise|who knows|collaborat\w*|active contributors?|active developers?|workload|assignees?|who is active|who worked on what)\b",
-            q_lower,
+        not is_unmatched_boundary
+        and (
+            re.search(
+                r"\b(contributors?|developers?|team|expertise|who knows|collaborat\w*|active contributors?|active developers?|workload|assignees?|who is active|who worked on what)\b",
+                q_lower,
+            )
+            or (question_style == "who" and not has_specific_entity and not scored_commits and not scored_prs and not scored_issues and not asks_health)
         )
-        or (question_style == "who" and not has_specific_entity and not scored_commits and not scored_prs and not scored_issues and not asks_health)
     )
     if asks_broad_people and not matched_people:
         intents.append("people_overview")
 
-    if not matched_prs and (
+    if not is_unmatched_boundary and not matched_prs and (
         re.search(r"\b(pull requests?|prs?|merged prs?|open prs?|pr reviews?)\b", q_lower)
         or (re.search(r"\breviews?\b", q_lower) and not asks_health and not matched_prs)
     ):
         intents.append("prs_overview")
 
-    if not matched_issues and (
+    if not is_unmatched_boundary and not matched_issues and (
         re.search(r"\b(issues?|jira|bugs?|tickets?|blockers?|sprints?|backlog|story points?)\b", q_lower)
         and not (asks_security_or_bugs and (scored_issues or scored_prs) and "issues" not in q_lower and "bugs" not in q_lower and "blockers" not in q_lower)
     ):
         intents.append("issues_overview")
 
+    asks_push_commit = bool(
+        not asks_runtime_secret
+        and not asks_health
+        and not re.search(
+            r"\b(direct\s+push(?:es)?|pushed\s+directly|push\s+protection|without\s+pr)\b",
+            q_lower,
+        )
+        and re.search(
+            r"\b("
+            r"push\s+(?:a|an|this|the|new)?\s*commits?|"
+            r"commit\s+(?:and|&)\s+push|"
+            r"push\s+(?:a\s+)?(?:file|doc|docs|readme|changelog|status|notes?|change|changes)|"
+            r"(?:create|add|write|update|edit|generate)\s+.*?\bpush\b|"
+            r"draft\s+(?:a\s+)?commit|make\s+(?:a\s+)?commit|"
+            r"push\s+commits?"
+            r")\b",
+            q_lower,
+        )
+    )
+    if asks_push_commit:
+        intents.append("push_commit")
+
+    asks_track_changes = bool(
+        not asks_runtime_secret
+        and not (unmatched_explicit_file and not has_specific_entity)
+        and re.search(
+            r"\b("
+            r"track\s+(?:recent\s+|latest\s+|live\s+|the\s+)?changes?|"
+            r"live\s+(?:github\s+)?(?:changes?|diff|status|commits?)|"
+            r"(?:what'?s|what\s+has)\s+changed\s+(?:live|since\s+last\s+sync|on\s+github)|"
+            r"check\s+(?:for\s+)?(?:new|latest|live)\s+(?:commits?|changes?)|"
+            r"compare\s+with\s+(?:live\s+)?github|"
+            r"(?:show|get|view)\s+(?:the\s+)?(?:code\s+)?diff\b|"
+            r"(?:latest|last|recent)\s+commit\s+diff|"
+            r"patch\s+(?:of|for)\s+commit"
+            r")\b",
+            q_lower,
+        )
+    )
+    if asks_track_changes:
+        intents.append("track_changes")
+
+    asks_humor_roast = bool(
+        not is_unmatched_boundary
+        and re.search(
+            r"\b("
+            r"tell\s+(?:me\s+)?(?:a\s+)?joke|jokes?|roast(?:\s+(?:my|this|the)\s+(?:repo|code|project|team))?|"
+            r"am\s+i\s+cooked|are\s+we\s+cooked|be\s+funny|make\s+me\s+laugh|humor|humour|meme|roast\s+it"
+            r")\b",
+            q_lower,
+        )
+    )
+    if asks_humor_roast:
+        intents.append("humor_roast")
+
+    asks_casual_chat = bool(
+        not is_unmatched_boundary
+        and not has_specific_entity
+        and not asks_health
+        and not asks_push_commit
+        and not asks_track_changes
+        and not asks_humor_roast
+        and (
+            re.search(
+                r"^(?:hi+|hey+|hello+|yo+|sup|hola|namaste|gm|good\s+(?:morning|afternoon|evening)|"
+                r"what'?s\s+up|kaisa\s+hai|kaise\s+ho|kya\s+haal(?:\s+hai)?|chill)\b",
+                q_lower,
+            )
+            or (
+                re.search(
+                    r"\b(how\s+are\s+you(?:\s+doing)?|who\s+are\s+you|you\s+cool|thanks?|thank\s+you|thx|"
+                    r"you'?re\s+(?:awesome|cool|great|funny|helpful)|talk\s+(?:like\s+a\s+)?human|be\s+(?:my\s+)?friend)\b",
+                    q_lower,
+                )
+                and "architecture" not in intents
+                and "next_steps" not in intents
+                and "workspace_meta" not in intents
+            )
+        )
+    )
+    if asks_casual_chat and not intents:
+        intents.append("casual_chat")
+
     if (
-        not matched_commits
+        not is_unmatched_boundary
+        and not asks_push_commit
+        and not asks_track_changes
+        and not matched_commits
         and "timeline" not in intents
         and "file_lookup" not in intents
         and not matched_people
@@ -1688,36 +2061,45 @@ def retrieve_query_context(
     ):
         intents.append("commits_overview")
 
-    if re.search(
+    if not is_unmatched_boundary and re.search(
         r"\b(sync(?:ed)?|missing|connected repo|setup|data available|limitations?|when was .* synced)\b",
         q_lower,
-    ) and not asks_workspace_meta:
+    ) and not asks_workspace_meta and not asks_track_changes:
         intents.append("setup_status")
 
     if re.search(
         r"\b(overview|summary|summarize)\b",
         q_lower,
-    ) and question_style != "architecture":
+    ) and question_style != "architecture" and not asks_push_commit:
         intents.append("project_overview")
 
-    if (scored_commits or scored_prs or scored_issues) and (
-        not intents or asks_security_or_bugs or question_style in ("yes_no", "why_how", "who")
+    if (scored_commits or scored_prs or scored_issues) and not asks_runtime_secret and not (
+        unmatched_explicit_file and not has_specific_entity
+    ) and not asks_push_commit and not asks_track_changes and not asks_humor_roast and not asks_casual_chat and (
+        not intents
+        or asks_security_or_bugs
+        or question_style in ("yes_no", "why_how", "who")
+        or (len(search_tokens) >= 1 and "architecture" not in intents and "health" not in intents and "next_steps" not in intents and "workspace_meta" not in intents)
     ):
         if "topic_search" not in intents:
             intents.append("topic_search")
 
     # 12. Heavy Multi-Hop & Analytical Query Solver (arbitrary repos, compound constraints, graphs)
-    analytical_result = _solve_compound_analytical_query(
-        intelligence=intelligence,
-        q_lower=q_lower,
-        matched_people=matched_people,
-        matched_files=matched_files,
-        matched_dirs=matched_dirs,
-        matched_prs=matched_prs,
-        matched_issues=matched_issues,
-        matched_commits=matched_commits,
-        date_filter=date_filter,
-        search_tokens=search_tokens,
+    analytical_result = (
+        None
+        if asks_runtime_secret
+        else _solve_compound_analytical_query(
+            intelligence=intelligence,
+            q_lower=q_lower,
+            matched_people=matched_people,
+            matched_files=matched_files,
+            matched_dirs=matched_dirs,
+            matched_prs=matched_prs,
+            matched_issues=matched_issues,
+            matched_commits=matched_commits,
+            date_filter=date_filter,
+            search_tokens=search_tokens,
+        )
     )
     if analytical_result:
         kind = analytical_result["kind"]
@@ -1728,11 +2110,19 @@ def retrieve_query_context(
         intents.append("project_overview")
 
     stack_profile = infer_project_purpose_and_stack(intelligence)
+    unmatched_file_tokens = [
+        ft for ft in file_like_tokens if ("." in ft or "/" in ft) and len(ft) >= 4
+    ]
 
     return {
         "intents": intents,
         "question_style": question_style,
         "asks_broad_overview": "project_overview" in intents,
+        "asks_runtime_secret": asks_runtime_secret,
+        "unmatched_explicit_file": bool(
+            unmatched_explicit_file and not has_specific_entity and not asks_push_commit
+        ),
+        "unmatched_file_tokens": unmatched_file_tokens[:5],
         "query_tokens": search_tokens,
         "date_filter": date_filter,
         "matched_commits": matched_commits[:8],
@@ -1829,12 +2219,11 @@ def _solve_compound_analytical_query(
             "tests_present_in_repo": coupling.get("tests_present_in_repo", False),
         }
 
-    # C. Contributor Side-by-Side Comparison ("compare Alice and Bob" or 2+ matched contributors)
-    if (len(matched_people) >= 2) or (
-        re.search(r"\b(compare|versus|vs\.?|overlap|difference between)\b", q_lower)
-        and len(matched_people) >= 1
-    ):
-        compare_people = matched_people[:3]
+    # C. Contributor Side-by-Side Comparison ("compare Alice and Bob" or 2+ directly named contributors)
+    direct_matched_people = [p for p in matched_people if p.get("_match_score", 0) >= 5]
+    explicit_compare = bool(re.search(r"\b(compare|versus|vs\.?|overlap|difference between)\b", q_lower))
+    if (len(direct_matched_people) >= 2) or (explicit_compare and len(matched_people) >= 1):
+        compare_people = (direct_matched_people if len(direct_matched_people) >= 2 else matched_people)[:3]
         if len(compare_people) == 1:
             all_p = intelligence["people"]["active_people"] + intelligence["people"]["earlier_people"]
             other = next((p for p in all_p if p["id"] != compare_people[0]["id"]), None)
@@ -1890,7 +2279,11 @@ def _solve_compound_analytical_query(
                 {
                     "root_type": "issue",
                     "root_label": f"{iss['issue_key']}: {iss['summary']}",
-                    "root_status": "CLOSED" if iss["is_closed"] else "OPEN",
+                    "root_status": f"{iss['status']} ({iss['source']})" if iss.get("source") == "jira" else ("CLOSED" if iss["is_closed"] else "OPEN"),
+                    "source": iss.get("source"),
+                    "sprint_name": iss.get("sprint_name"),
+                    "epic_key": iss.get("epic_key"),
+                    "assignee": iss.get("assignee"),
                     "prs": [f"PR #{pr['number']} ({pr['state']})" for pr in linked_prs],
                     "commits": [f"{c['short_sha']}: {c['first_line']}" for c in linked_commits[:6]],
                     "files": touched_files,
@@ -1928,10 +2321,65 @@ def _solve_compound_analytical_query(
         if chains:
             return {"kind": "traceability_chain", "chains": chains}
 
+    # E0. Unified GitHub <-> Jira Traceability & Sprint Breakdown
+    jira_issues_cat = [i for i in intelligence["issues_catalog"] if i.get("source") == "jira"]
+    if re.search(r"\b(jira|sprints?)\b", q_lower) and re.search(
+        r"\b(trace|link(?:ed)?|unlinked|without|connect(?:ion|ed)?|github|prs?|commits?|coverage|status|progress|graph|overview|summary)\b",
+        q_lower,
+    ) and not (matched_issues and re.search(r"\b(trace|chain|lineage)\b", q_lower)):
+        linked_jira = [
+            i for i in jira_issues_cat if i.get("linked_commits") or i.get("linked_prs")
+        ]
+        unlinked_jira = [
+            i for i in jira_issues_cat if not i.get("linked_commits") and not i.get("linked_prs")
+        ]
+        synced_jira_keys = {
+            (i.get("issue_key") or "").upper()
+            for i in jira_issues_cat
+            if i.get("issue_key")
+        }
+        prs_with_jira = [
+            pr for pr in prs_cat
+            if any(k.upper() in synced_jira_keys for k in pr.get("linked_issue_keys", []))
+        ]
+        prs_without_jira = [
+            pr for pr in prs_cat
+            if not any(k.upper() in synced_jira_keys for k in pr.get("linked_issue_keys", []))
+        ]
+        sprints_map: dict[str, dict[str, Any]] = {}
+        for ji in jira_issues_cat:
+            sp = ji.get("sprint_name") or "Backlog / No Sprint"
+            entry = sprints_map.setdefault(
+                sp, {"sprint": sp, "total": 0, "done": 0, "linked_to_code": 0}
+            )
+            entry["total"] += 1
+            if ji.get("is_closed"):
+                entry["done"] += 1
+            if ji.get("linked_commits") or ji.get("linked_prs"):
+                entry["linked_to_code"] += 1
+        return {
+            "kind": "jira_github_traceability",
+            "jira_project_key": intelligence["project"].get("jira_project_key"),
+            "jira_total": len(jira_issues_cat),
+            "jira_linked": len(linked_jira),
+            "jira_unlinked": len(unlinked_jira),
+            "prs_total": len(prs_cat),
+            "prs_with_jira": len(prs_with_jira),
+            "prs_without_jira": prs_without_jira[:8],
+            "linked_items": linked_jira[:8],
+            "unlinked_items": unlinked_jira[:8],
+            "sprints": list(sprints_map.values())[:6],
+        }
+
     # E. Compound Multi-Constraint Filters ("unreviewed PRs touching backend", "large commits without issue", etc.)
     want_unreviewed = bool(re.search(r"\b(unreviewed|without review|0 reviews?|no reviews?)\b", q_lower))
     want_direct_push = bool(re.search(r"\b(direct push(?:es)?|without pr|no pr)\b", q_lower))
-    want_no_issue = bool(re.search(r"\b(without (?:an? )?issue|unlinked|no issue|orphan)\b", q_lower))
+    want_no_issue = bool(
+        re.search(
+            r"\b(without (?:(?:an?|any|linked|jira|github)\s+)*issues?|no (?:linked\s+)?issues?|unlinked|orphan)\b",
+            q_lower,
+        )
+    )
     want_no_tests = bool(re.search(r"\b(without tests?|no tests?|untested)\b", q_lower))
     min_files_m = re.search(r"\b(more than|over|at least|>=?)\s*(\d+)\s+files?\b", q_lower)
     if min_files_m:
@@ -1946,7 +2394,9 @@ def _solve_compound_analytical_query(
     if (predicates_active >= 2) or (predicates_active == 1 and has_scope_filter and (asks_prs_target or asks_commits_target)):
         consumed_tokens: set[str] = {
             "unreviewed", "review", "reviews", "direct", "push", "pushes",
-            "issue", "issues", "unlinked", "orphan", "test", "tests", "untested",
+            "issue", "issues", "unlinked", "linked", "orphan", "exist", "exists",
+            "without", "missing", "having", "touched", "modified", "changed",
+            "test", "tests", "untested",
             "large", "huge", "big", "multi", "file", "files", "pr", "prs",
             "commit", "commits", "pull", "request", "requests",
         }
@@ -2080,7 +2530,13 @@ def infer_project_purpose_and_stack(intelligence: dict[str, Any]) -> dict[str, A
             elif s.startswith("Topics:"):
                 synced_topics = [x.strip() for x in s.replace("Topics:", "", 1).split(",") if x.strip()]
             elif s.startswith("README:"):
-                readme_excerpt = s.replace("README:", "", 1).strip()[:450]
+                raw_rm = s.replace("README:", "", 1).strip()
+                raw_rm = re.sub(r"<!--.*?(?:-->|$)", " ", raw_rm, flags=re.DOTALL)
+                raw_rm = re.sub(r"<[^>]+>", " ", raw_rm)
+                raw_rm = re.sub(r"<[^>\n]*$", " ", raw_rm)
+                raw_rm = re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", raw_rm)
+                raw_rm = " ".join(raw_rm.split()).strip()
+                readme_excerpt = raw_rm[:700] if raw_rm else None
             elif s and not github_desc:
                 github_desc = s
 
@@ -2106,12 +2562,10 @@ def infer_project_purpose_and_stack(intelligence: dict[str, Any]) -> dict[str, A
     rb_count = sum(1 for p in lower_paths if p.endswith(".rb") or p.endswith("gemfile"))
 
     stack_signals: list[str] = []
-    node_primary = any("server.js" in p for p in lower_paths) or (js_count + html_count > ts_count)
-    if node_primary and (js_count >= 1 or html_count >= 2):
-        if any("server.js" in p or p.endswith("package.json") for p in lower_paths):
-            stack_signals.append("Node.js server (`server.js`) with HTML/JavaScript web pages")
-        else:
-            stack_signals.append("Web frontend (HTML/JavaScript)")
+    if any(p.endswith("server.js") for p in lower_paths) and (js_count >= 1 or html_count >= 2):
+        stack_signals.append("Node.js server (`server.js`) with HTML/JavaScript web pages")
+    elif html_count >= 2 and ts_count == 0:
+        stack_signals.append("Web frontend (HTML/JavaScript)")
     elif ts_count >= 2 or (ts_count >= 1 and js_count == 0 and html_count == 0):
         if "next.js" in corpus or "nextjs" in corpus or any("app/" in p and p.endswith(".tsx") for p in lower_paths):
             stack_signals.append("Next.js & TypeScript web interface")
@@ -2121,6 +2575,8 @@ def infer_project_purpose_and_stack(intelligence: dict[str, Any]) -> dict[str, A
             stack_signals.append("Vue / TypeScript frontend")
         else:
             stack_signals.append("TypeScript application")
+    elif js_count >= 2:
+        stack_signals.append("JavaScript / Node.js modules")
 
     if any("maplibre" in corpus or "civicmap" in p for p in lower_paths):
         stack_signals.append("MapLibre interactive mapping (`CivicMap`)")
@@ -2170,9 +2626,18 @@ def infer_project_purpose_and_stack(intelligence: dict[str, Any]) -> dict[str, A
     if github_desc:
         domain_phrases.append(github_desc.rstrip("."))
     elif readme_excerpt:
-        domain_phrases.append(_clean_prose_text(readme_excerpt, 240).rstrip("."))
+        cleaned_readme = " ".join(readme_excerpt.split())
+        if len(cleaned_readme) > 240:
+            cleaned_readme = cleaned_readme[:240].rsplit(" ", 1)[0].rstrip(".,;:") + "..."
+        domain_phrases.append(cleaned_readme.rstrip("."))
 
     capability_notes: list[str] = []
+    # Prefer synced GitHub topics first when present (they describe domain mission accurately across any repo)
+    for tp in synced_topics[:5]:
+        clean_tp = tp.replace("-", " ").strip()
+        if clean_tp and len(clean_tp) >= 4 and clean_tp not in " ".join(capability_notes).lower():
+            capability_notes.append(clean_tp)
+
     joined_themes = " | ".join(theme_labels).lower()
     if "attendance" in joined_themes or "qr" in joined_themes or any("checkin" in p for p in lower_paths):
         capability_notes.append("QR-based attendance & check-in")
@@ -2184,13 +2649,12 @@ def infer_project_purpose_and_stack(intelligence: dict[str, Any]) -> dict[str, A
         capability_notes.append("interactive civic issue mapping and complaint validation/triage")
     if "newsify" in (proj.get("name") or "").lower() or "articlecache" in corpus or "nlp_documentation" in corpus:
         capability_notes.append("news aggregation / article caching with NLP helpers")
-    if "authentication" in joined_themes or any("login.html" in p for p in lower_paths) or "jwt" in corpus:
+    if (
+        len(capability_notes) < 4
+        and ("authentication" in joined_themes or any("login.html" in p for p in lower_paths) or "jwt" in corpus)
+    ):
         capability_notes.append("user login and security controls")
 
-    for tp in synced_topics[:3]:
-        clean_tp = tp.replace("-", " ").strip()
-        if clean_tp and clean_tp not in " ".join(capability_notes).lower():
-            capability_notes.append(clean_tp)
     if not capability_notes and theme_labels:
         capability_notes = [t.lower() for t in theme_labels[:4]]
 
@@ -2238,7 +2702,16 @@ def format_compact_llm_context(
 
     targeted: dict[str, Any] = {
         "detected_intents": retrieval["intents"],
+        "boundary_flags": {
+            "asks_runtime_secret": bool(retrieval.get("asks_runtime_secret")),
+            "unmatched_explicit_file": bool(retrieval.get("unmatched_explicit_file")),
+            "unmatched_file_tokens": retrieval.get("unmatched_file_tokens", []),
+            "missing_files_count": timeline["missing_files_count"],
+            "history_may_be_capped": ov["total_commits"] >= 4500,
+        },
     }
+    if retrieval.get("analytical_result"):
+        targeted["analytical_result"] = retrieval["analytical_result"]
     if retrieval["date_filter"]:
         targeted["date_filter"] = retrieval["date_filter"]
     if retrieval["matched_commits"]:
@@ -2460,11 +2933,30 @@ def format_compact_llm_context(
             for i in intelligence["issues_catalog"][:20]
         ],
         "explorer_graph_counts": explorer["counts"],
+        "coverage": {
+            "synced_commits": ov["total_commits"],
+            "missing_files_count": timeline["missing_files_count"],
+            "files_indexed_count": len(intelligence["files_catalog"]),
+            "history_may_be_capped": ov["total_commits"] >= 4500,
+            "jira_issues_count": sum(
+                1 for i in intelligence["issues_catalog"] if i.get("source") == "jira"
+            ),
+            "github_issues_count": sum(
+                1 for i in intelligence["issues_catalog"] if i.get("source") != "jira"
+            ),
+            "synced_at": proj["synced_at"],
+        },
         "neo4j_graph": {
             "available": bool(neo4j_summary.get("neo4j_available")) if neo4j_summary else False,
             "total_nodes": neo4j_summary.get("total_nodes", 0) if neo4j_summary else 0,
             "total_relationships": neo4j_summary.get("total_relationships", 0) if neo4j_summary else 0,
             "relationships_by_type": neo4j_summary.get("relationships_by_type", {}) if neo4j_summary else {},
+            "sprints": neo4j_summary.get("sprints", []) if neo4j_summary else [],
+            "cochange_pairs": (
+                (neo4j_summary.get("cochange_pairs") or [])[:8]
+                if neo4j_summary and neo4j_summary.get("cochange_pairs")
+                else intelligence.get("coupling", {}).get("top_pairs", [])[:8]
+            ),
         },
         "developer_collaboration": intelligence["collaborations"][:8],
         "targeted_query_results": targeted,

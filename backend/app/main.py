@@ -43,6 +43,18 @@ async def lifespan(app: FastAPI):
         await conn.execute(
             text("ALTER TABLE pull_requests ADD COLUMN IF NOT EXISTS merge_commit_sha VARCHAR(40)")
         )
+        await conn.execute(
+            text("ALTER TABLE issues ADD COLUMN IF NOT EXISTS sprint_name VARCHAR(200)")
+        )
+        await conn.execute(
+            text("ALTER TABLE issues ADD COLUMN IF NOT EXISTS epic_key VARCHAR(120)")
+        )
+        await conn.execute(
+            text("ALTER TABLE issues ADD COLUMN IF NOT EXISTS epic_summary VARCHAR(500)")
+        )
+        await conn.execute(
+            text("ALTER TABLE issues ADD COLUMN IF NOT EXISTS story_points FLOAT")
+        )
     await ensure_collection()
     yield
     # Shutdown

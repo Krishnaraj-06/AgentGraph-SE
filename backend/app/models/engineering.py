@@ -1,7 +1,7 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from sqlalchemy import String, DateTime, ForeignKey, Integer, Text, Float, Boolean, UniqueConstraint
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -84,6 +84,10 @@ class Issue(Base):
     url: Mapped[str | None] = mapped_column(Text, nullable=True)
     assignee: Mapped[str | None] = mapped_column(String(255), nullable=True)
     reporter: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    sprint_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    epic_key: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    epic_summary: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    story_points: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_closed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -100,6 +104,24 @@ class GraphBuildJob(Base):
     message: Mapped[str] = mapped_column(String(500), default="Graph build queued.", nullable=False)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     stats: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ProjectSyncJob(Base):
+    __tablename__ = "project_sync_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="queued", nullable=False)
+    progress: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    stage: Mapped[str] = mapped_column(String(80), default="queued", nullable=False)
+    message: Mapped[str] = mapped_column(String(500), default="Sync queued.", nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sync_mode: Mapped[str] = mapped_column(String(40), default="workspace_token", nullable=False)
+    auto_build_graph: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

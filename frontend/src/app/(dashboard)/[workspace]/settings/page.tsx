@@ -22,6 +22,29 @@ interface Props {
   params: Promise<{ workspace: string }>;
 }
 
+const PUBLIC_JIRA_INSTANCES = [
+  {
+    label: "Apache Public Jira (No Account Required)",
+    url: "https://issues.apache.org/jira",
+    hint: "Supports Apache ZooKeeper (ZOOKEEPER), Ozone (HDDS), Kafka (KAFKA), and hundreds of ASF projects.",
+  },
+  {
+    label: "Atlassian Public Issue Tracker",
+    url: "https://jira.atlassian.com",
+    hint: "Public read-only Atlassian issue tracker (JRACLOUD, CONFSERVER, BCLOUD).",
+  },
+  {
+    label: "MongoDB Public Jira",
+    url: "https://jira.mongodb.org",
+    hint: "Public read-only MongoDB tracker (SERVER, PYTHON, NODE).",
+  },
+  {
+    label: "Red Hat Public Jira",
+    url: "https://issues.redhat.com",
+    hint: "Public read-only Red Hat issue tracker (KEYCLOAK, QUARKUS, JBEAP).",
+  },
+];
+
 export default function SettingsPage({ params }: Props) {
   const { workspace } = use(params);
   const queryClient = useQueryClient();
@@ -30,6 +53,7 @@ export default function SettingsPage({ params }: Props) {
   const [apiToken, setApiToken] = useState("");
   const [jiraLoading, setJiraLoading] = useState(false);
   const [jiraError, setJiraError] = useState<string | null>(null);
+  const [jiraNotice, setJiraNotice] = useState<string | null>(null);
   const [showJiraForm, setShowJiraForm] = useState(false);
 
   const { data: jiraStatus = { connected: false } as JiraStatus } = useQuery({
@@ -37,18 +61,27 @@ export default function SettingsPage({ params }: Props) {
     queryFn: () => jiraApi.status(workspace),
   });
 
-  const connectJira = async () => {
+  const connectJira = async (override?: { site_url: string; public_mode?: boolean }) => {
     setJiraLoading(true);
     setJiraError(null);
+    setJiraNotice(null);
+    const targetSite = (override?.site_url ?? siteUrl).trim();
+    const isPublic = Boolean(override?.public_mode);
     try {
       const connected = await jiraApi.connect(workspace, {
-        site_url: siteUrl.trim(),
-        email: email.trim(),
-        api_token: apiToken.trim(),
+        site_url: targetSite,
+        email: isPublic ? "" : email.trim(),
+        api_token: isPublic ? "" : apiToken.trim(),
+        public_mode: isPublic,
       });
       queryClient.setQueryData(["jira-status", workspace], connected);
       setApiToken("");
       setShowJiraForm(false);
+      setJiraNotice(
+        isPublic
+          ? `Connected to public read-only Jira at ${targetSite}. Link any project key on the Projects page.`
+          : `Connected to Jira Cloud at ${targetSite}.`
+      );
     } catch (err: unknown) {
       const detail = (err as { response?: { data?: { detail?: string } } })
         ?.response?.data?.detail;
@@ -84,20 +117,29 @@ export default function SettingsPage({ params }: Props) {
                   J
                 </div>
                 <div>
-                  <CardTitle className="text-sm font-semibold">Jira Cloud</CardTitle>
-                  <p className="text-xs text-muted-foreground">Sprint &amp; issue tracking sync</p>
+                  <CardTitle className="text-sm font-semibold">
+                    Jira Integration (Public &amp; Cloud)
+                  </CardTitle>
+                  <p className="text-xs text-muted-foreground">
+                    Sync open-source public Jira or private Atlassian Cloud sprints &amp; issues
+                  </p>
                 </div>
                 {jiraStatus.connected && (
                   <Badge variant="success" className="ml-auto">
                     <CheckCircle2 className="mr-1 h-3 w-3" />
-                    Connected
+                    {jiraStatus.public_mode ? "Public Read-Only" : "Connected"}
                   </Badge>
                 )}
               </div>
             </CardHeader>
             <CardContent className="space-y-3">
+              {jiraNotice && (
+                <div role="status" aria-live="polite">
+                  <Alert variant="success">{jiraNotice}</Alert>
+                </div>
+              )}
               {jiraStatus.connected && !showJiraForm ? (
-                <div className="flex items-center gap-2 rounded-lg bg-muted px-3 py-2">
+                <div className="flex flex-wrap items-center gap-2 rounded-lg bg-muted px-3 py-2">
                   <span className="text-sm font-medium">{jiraStatus.account}</span>
                   <a
                     href={jiraStatus.site_url}
@@ -108,57 +150,148 @@ export default function SettingsPage({ params }: Props) {
                     Jira site
                   </a>
                   <Button
+                    type="button"
                     size="sm"
                     variant="ghost"
                     onClick={() => {
                       setSiteUrl(jiraStatus.site_url ?? "");
-                      setEmail(jiraStatus.account ?? "");
+                      setEmail(jiraStatus.public_mode ? "" : jiraStatus.account ?? "");
                       setShowJiraForm(true);
                     }}
                   >
-                    Reconnect
+                    Switch / Reconnect
                   </Button>
                 </div>
               ) : (
-                <>
-                  <Alert variant="info">
-                    Use a Jira Cloud site URL, account email, and API token. Generate tokens at{" "}
-                    <a
-                      href="https://id.atlassian.com/manage-profile/security/api-tokens"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="font-medium underline underline-offset-2"
-                    >
-                      Atlassian security settings
-                    </a>.
-                  </Alert>
-                  {jiraError && <Alert variant="error">{jiraError}</Alert>}
-                  <Input
-                    type="url"
-                    placeholder="https://your-company.atlassian.net"
-                    value={siteUrl}
-                    onChange={(event) => setSiteUrl(event.target.value)}
-                  />
-                  <Input
-                    type="email"
-                    placeholder="Jira account email"
-                    value={email}
-                    onChange={(event) => setEmail(event.target.value)}
-                  />
-                  <Input
-                    type="password"
-                    placeholder="Jira API token"
-                    value={apiToken}
-                    onChange={(event) => setApiToken(event.target.value)}
-                  />
-                  <Button
-                    onClick={connectJira}
-                    loading={jiraLoading}
-                    disabled={!siteUrl.trim() || !email.trim() || !apiToken.trim()}
+                <div className="space-y-4">
+                  <div className="rounded-lg border border-border/80 bg-secondary/30 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-foreground">
+                        No Jira account? Connect Public Open-Source Jira (1-click)
+                      </p>
+                      <Badge variant="outline" className="text-[10px]">Free · Read-only</Badge>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      Public Jira servers expose real issue trackers anonymously for open-source projects like Apache ZooKeeper and Apache Ozone.
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {PUBLIC_JIRA_INSTANCES.map((instance) => (
+                        <Button
+                          key={instance.url}
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={jiraLoading}
+                          title={instance.hint}
+                          onClick={() => connectJira({ site_url: instance.url, public_mode: true })}
+                          className="h-8 text-xs"
+                        >
+                          {instance.label}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <form
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void connectJira();
+                    }}
+                    className="space-y-3"
+                    aria-label="Connect private Jira Cloud"
                   >
-                    {jiraStatus.connected ? "Reconnect Jira" : "Connect Jira"}
-                  </Button>
-                </>
+                    <Alert variant="info">
+                      Or connect your own private Jira Cloud site using an API token from{" "}
+                      <a
+                        href="https://id.atlassian.com/manage-profile/security/api-tokens"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-medium underline underline-offset-2"
+                      >
+                        Atlassian security settings
+                      </a>
+                      .
+                    </Alert>
+                    {jiraError && (
+                      <div role="alert">
+                        <Alert variant="error">{jiraError}</Alert>
+                      </div>
+                    )}
+                    <div className="space-y-1">
+                      <label htmlFor="jira-site-url" className="text-xs font-medium text-foreground">
+                        Jira Cloud Site URL <span aria-hidden="true">*</span>
+                      </label>
+                      <p id="jira-site-help" className="text-[11px] text-muted-foreground">
+                        Use HTTPS Atlassian URL, e.g. https://your-company.atlassian.net
+                      </p>
+                      <Input
+                        id="jira-site-url"
+                        name="site_url"
+                        type="url"
+                        required
+                        autoComplete="url"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        aria-describedby="jira-site-help"
+                        placeholder="https://your-company.atlassian.net"
+                        value={siteUrl}
+                        onChange={(event) => setSiteUrl(event.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="jira-email" className="text-xs font-medium text-foreground">
+                        Jira Account Email <span aria-hidden="true">*</span>
+                      </label>
+                      <Input
+                        id="jira-email"
+                        name="email"
+                        type="email"
+                        required
+                        autoComplete="email"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        placeholder="you@company.com"
+                        value={email}
+                        onChange={(event) => setEmail(event.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="jira-token" className="text-xs font-medium text-foreground">
+                        Jira API Token <span aria-hidden="true">*</span>
+                      </label>
+                      <Input
+                        id="jira-token"
+                        name="api_token"
+                        type="password"
+                        required
+                        autoComplete="off"
+                        placeholder="Atlassian API token"
+                        value={apiToken}
+                        onChange={(event) => setApiToken(event.target.value)}
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="submit"
+                        loading={jiraLoading}
+                        disabled={!siteUrl.trim() || !email.trim() || !apiToken.trim()}
+                      >
+                        {jiraStatus.connected ? "Reconnect Jira Cloud" : "Connect Jira Cloud"}
+                      </Button>
+                      {showJiraForm && jiraStatus.connected && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          onClick={() => setShowJiraForm(false)}
+                        >
+                          Cancel
+                        </Button>
+                      )}
+                    </div>
+                  </form>
+                </div>
               )}
             </CardContent>
           </Card>

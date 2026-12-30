@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, use } from "react";
+import { useState, useEffect, useMemo, useRef, use } from "react";
 import Link from "next/link";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion, AnimatePresence } from "framer-motion";
@@ -20,6 +20,7 @@ import {
   Search,
   MessageSquareCode,
   ExternalLink,
+  Layers,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -28,11 +29,15 @@ import { Badge } from "@/components/ui/badge";
 import { Alert } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
 import { projectsApi } from "@/lib/projects-api";
-import { githubApi, type SyncStatus } from "@/lib/github-api";
+import { githubApi, type SyncJobStatus, type SyncStatus } from "@/lib/github-api";
 import { graphApi, type GraphBuildStatus } from "@/lib/graph-api";
 import { copilotApi } from "@/lib/copilot-api";
 import { formatRelativeTime, cn } from "@/lib/utils";
-import { jiraApi, type JiraStatus } from "@/lib/jira-api";
+import {
+  jiraApi,
+  type JiraIssueItem,
+  type JiraStatus,
+} from "@/lib/jira-api";
 import type { Project } from "@/types";
 import { useAuthStore } from "@/lib/store";
 
@@ -47,18 +52,57 @@ function formatRepoLabel(repo: string | null) {
   return repo.replace(/^https?:\/\/(www\.)?github\.com\//i, "").replace(/\.git$/i, "");
 }
 
+function isErrorMessage(msg: string) {
+  const lower = msg.toLowerCase();
+  return [
+    "failed",
+    "rate limit",
+    "exceeded",
+    "error",
+    "could not",
+    "lost connection",
+    "not found",
+    "permission",
+    "rejected",
+    "must match",
+    "required",
+  ].some((word) => lower.includes(word));
+}
+
+function formatSyncMessage(msg: string) {
+  return msg.replace(/Resets at (\d{9,11})\.?/i, (_match, rawTs: string) => {
+    const epochMs = Number(rawTs) * 1000;
+    if (!Number.isFinite(epochMs)) return `Resets at ${rawTs}.`;
+    const timeLabel = new Date(epochMs).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    return `Resets at ${timeLabel}.`;
+  });
+}
+
+const PUBLIC_JIRA_SITE_OPTIONS = [
+  { label: "Apache Public Jira (No Account)", url: "https://issues.apache.org/jira" },
+  { label: "Atlassian Public Jira", url: "https://jira.atlassian.com" },
+  { label: "MongoDB Public Jira", url: "https://jira.mongodb.org" },
+  { label: "Red Hat Public Jira", url: "https://issues.redhat.com" },
+];
+
 export default function ProjectsPage({ params }: Props) {
   const { workspace } = use(params);
   const queryClient = useQueryClient();
   const [showCreate, setShowCreate] = useState(false);
   const [newName, setNewName] = useState("");
   const [newRepo, setNewRepo] = useState("");
+  const [newJiraKey, setNewJiraKey] = useState("");
+  const [newJiraSiteUrl, setNewJiraSiteUrl] = useState("");
   const [creating, setCreating] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
 
   const [syncStatuses, setSyncStatuses] = useState<Record<string, SyncStatus>>({});
+  const [syncJobStatuses, setSyncJobStatuses] = useState<Record<string, SyncJobStatus>>({});
   const [syncing, setSyncing] = useState<string | null>(null);
   const [syncResult, setSyncResult] = useState<{ id: string; msg: string } | null>(null);
   const [buildingGraph, setBuildingGraph] = useState<string | null>(null);
@@ -88,6 +132,11 @@ export default function ProjectsPage({ params }: Props) {
   const { data: jiraStatus = { connected: false } as JiraStatus } = useQuery({
     queryKey: ["jira-status", workspace],
     queryFn: () => jiraApi.status(workspace),
+  });
+
+  const { data: publicPresets = [] } = useQuery({
+    queryKey: ["github-public-presets", workspace],
+    queryFn: () => githubApi.publicPresets(workspace).catch(() => []),
   });
 
   const contextByProject = useMemo(() => {
@@ -147,12 +196,78 @@ export default function ProjectsPage({ params }: Props) {
     }
   };
 
+  const pollSyncJob = async (
+    projectId: string,
+    jobId: string,
+    shouldContinue: () => boolean = () => true
+  ) => {
+    while (shouldContinue()) {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      if (!shouldContinue()) return;
+      let current: SyncJobStatus;
+      try {
+        current = await githubApi.syncJobStatus(workspace, jobId);
+      } catch {
+        setSyncResult({
+          id: projectId,
+          msg: "Lost connection while polling sync progress. Refresh to check status.",
+        });
+        return;
+      }
+      setSyncJobStatuses((previous) => ({ ...previous, [projectId]: current }));
+      if (current.status === "completed") {
+        const s = current.summary ?? {};
+        const modeTag = current.sync_mode === "public_anonymous" ? " (public API)" : "";
+        const graphNote = current.auto_build_graph ? " & built graph" : "";
+        const jiraNote =
+          typeof s.jira_issues_ingested === "number" && s.jira_issues_ingested > 0
+            ? `, ${s.jira_issues_ingested} Jira`
+            : "";
+        setSyncResult({
+          id: projectId,
+          msg: `✓ Synced${modeTag}${graphNote} — ${s.commits ?? 0} commits, ${s.pull_requests ?? 0} PRs, ${s.issues ?? 0} issues${jiraNote}.`,
+        });
+        const [, status] = await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["projects", workspace] }),
+          githubApi.syncStatus(workspace, projectId),
+        ]);
+        setSyncStatuses((prev) => ({ ...prev, [projectId]: status }));
+        void queryClient.invalidateQueries({ queryKey: ["jira-status", workspace] });
+        void queryClient.invalidateQueries({ queryKey: ["jira-issues", workspace, projectId] });
+        void queryClient.invalidateQueries({ queryKey: ["graph", workspace, projectId] });
+        void queryClient.invalidateQueries({ queryKey: ["overview", workspace] });
+        void queryClient.invalidateQueries({ queryKey: ["copilot-context", workspace] });
+        return;
+      }
+      if (current.status === "failed") {
+        setSyncResult({
+          id: projectId,
+          msg: current.error ?? "Sync failed. Check repository access and try again.",
+        });
+        return;
+      }
+    }
+  };
+
   useEffect(() => {
     if (projects.length === 0) return;
     let active = true;
-    const restoreGraphBuilds = async () => {
+    const restoreRunningJobs = async () => {
       await Promise.all(
         projects.map(async (project) => {
+          try {
+            const sJob = await githubApi.latestSyncJobStatus(workspace, project.id);
+            if (active && sJob) {
+              setSyncJobStatuses((prev) => ({ ...prev, [project.id]: sJob }));
+              if (sJob.status === "running" || sJob.status === "queued") {
+                setSyncing(project.id);
+                await pollSyncJob(project.id, sJob.job_id, () => active);
+                if (active) setSyncing((curr) => (curr === project.id ? null : curr));
+              }
+            }
+          } catch {
+            /* ignore if offline */
+          }
           let status: GraphBuildStatus | null;
           try {
             status = await graphApi.latestBuildStatus(workspace, project.id);
@@ -169,7 +284,7 @@ export default function ProjectsPage({ params }: Props) {
         })
       );
     };
-    void restoreGraphBuilds();
+    void restoreRunningJobs();
     return () => {
       active = false;
     };
@@ -191,18 +306,32 @@ export default function ProjectsPage({ params }: Props) {
       const cleanedRepo = newRepo.trim()
         ? formatRepoLabel(newRepo.trim()) ?? undefined
         : undefined;
+      const cleanedJiraKey = newJiraKey.trim()
+        ? newJiraKey.trim().toUpperCase()
+        : undefined;
+      const cleanedJiraSite = newJiraSiteUrl.trim() || undefined;
       const project = await projectsApi.create(workspace, {
         name: newName.trim(),
         ...(cleanedRepo ? { github_repo_full_name: cleanedRepo } : {}),
+        ...(cleanedJiraKey ? { jira_project_key: cleanedJiraKey } : {}),
       });
+      if (cleanedJiraKey && cleanedJiraSite) {
+        await jiraApi
+          .linkProject(workspace, project.id, cleanedJiraKey, cleanedJiraSite)
+          .catch(() => null);
+        void queryClient.invalidateQueries({ queryKey: ["jira-status", workspace] });
+      }
       queryClient.setQueryData<Project[]>(["projects", workspace], (prev = []) => [...prev, project]);
       void queryClient.invalidateQueries({ queryKey: ["overview", workspace] });
       void queryClient.invalidateQueries({ queryKey: ["copilot-context", workspace] });
       setNewName("");
       setNewRepo("");
+      setNewJiraKey("");
+      setNewJiraSiteUrl("");
       setShowCreate(false);
-    } catch {
-      setError("Failed to create project.");
+    } catch (err: unknown) {
+      const msg = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(typeof msg === "string" ? msg : "Failed to create project.");
     } finally {
       setCreating(false);
     }
@@ -240,30 +369,16 @@ export default function ProjectsPage({ params }: Props) {
   const handleSync = async (projectId: string) => {
     setSyncing(projectId);
     setSyncResult(null);
+    setGraphResult(null);
     try {
-      const result = await githubApi.triggerSync(workspace, projectId);
-      setSyncResult({
-        id: projectId,
-        msg: `✓ Synced — ${result.commits_ingested} commits, ${result.prs_ingested} PRs, ${result.issues_ingested} issues.`,
-      });
-      const [, status] = await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["projects", workspace] }),
-        githubApi.syncStatus(workspace, projectId),
-      ]);
-      void queryClient.invalidateQueries({ queryKey: ["overview", workspace] });
-      void queryClient.invalidateQueries({ queryKey: ["copilot-context", workspace] });
-      setSyncStatuses((prev) => ({ ...prev, [projectId]: status }));
+      const started = await githubApi.startSync(workspace, projectId, true);
+      setSyncJobStatuses((previous) => ({ ...previous, [projectId]: started }));
+      await pollSyncJob(projectId, started.job_id);
     } catch (err: unknown) {
       const msg = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
-      const timeout = (err as { code?: string })?.code === "ECONNABORTED";
       setSyncResult({
         id: projectId,
-        msg:
-          typeof msg === "string"
-            ? msg
-            : timeout
-            ? "Sync is taking longer than expected. Check the sync status before retrying."
-            : "Sync failed. Please try again.",
+        msg: typeof msg === "string" ? msg : "Sync failed. Please try again.",
       });
     } finally {
       setSyncing(null);
@@ -306,19 +421,22 @@ export default function ProjectsPage({ params }: Props) {
     return projects.map((p) => {
       const ctx = contextByProject[p.id];
       const sync = syncStatuses[p.id];
+      const syncJob = syncJobStatuses[p.id];
       const buildStatus = graphBuildStatuses[p.id];
       const commitCount = sync?.commit_count ?? ctx?.total_commits ?? 0;
       const prCount = sync?.pr_count ?? ctx?.total_pull_requests ?? 0;
       const issueCount = sync?.issue_count ?? ctx?.total_issues ?? 0;
       const graphBuilt =
         Boolean(ctx?.graph_available) ||
-        buildStatus?.status === "completed";
+        buildStatus?.status === "completed" ||
+        Boolean(syncJob?.status === "completed" && syncJob?.auto_build_graph);
       const graphNodes = ctx?.graph_nodes_count ?? 0;
       const isSynced = Boolean(p.synced_at || sync?.synced_at || commitCount > 0);
       return {
         project: p,
         ctx,
         sync,
+        syncJob,
         buildStatus,
         commitCount,
         prCount,
@@ -328,7 +446,7 @@ export default function ProjectsPage({ params }: Props) {
         isSynced,
       };
     });
-  }, [projects, contextByProject, syncStatuses, graphBuildStatuses]);
+  }, [projects, contextByProject, syncStatuses, syncJobStatuses, graphBuildStatuses]);
 
   const counts = useMemo(() => {
     return {
@@ -426,31 +544,118 @@ export default function ProjectsPage({ params }: Props) {
                 </Button>
               </CardHeader>
               <CardContent className="space-y-3">
-                {error && <Alert variant="error">{error}</Alert>}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <Input
-                    placeholder="Project name (e.g. AgentGraph)"
-                    value={newName}
-                    onChange={(e) => setNewName(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && handleCreate()}
-                    autoFocus
-                  />
-                  <Input
-                    placeholder="GitHub repo (optional, e.g. owner/repo)"
-                    value={newRepo}
-                    onChange={(e) => setNewRepo(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && handleCreate()}
-                    className="font-mono text-xs"
-                  />
-                </div>
-                <div className="flex justify-end gap-2">
-                  <Button variant="ghost" size="sm" onClick={() => setShowCreate(false)}>
-                    Cancel
-                  </Button>
-                  <Button size="sm" onClick={handleCreate} loading={creating} disabled={!newName.trim()}>
-                    Create Project
-                  </Button>
-                </div>
+                {error && (
+                  <div role="alert">
+                    <Alert variant="error">{error}</Alert>
+                  </div>
+                )}
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void handleCreate();
+                  }}
+                  className="space-y-3"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="space-y-1">
+                      <label htmlFor="create-project-name" className="text-xs font-medium text-foreground">
+                        Project name <span aria-hidden="true">*</span>
+                      </label>
+                      <Input
+                        id="create-project-name"
+                        name="name"
+                        required
+                        placeholder="e.g. Apache ZooKeeper or AttendIQ"
+                        value={newName}
+                        onChange={(e) => setNewName(e.target.value)}
+                        autoFocus
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="create-project-repo" className="text-xs font-medium text-foreground">
+                        GitHub repo (owner/repo)
+                      </label>
+                      <Input
+                        id="create-project-repo"
+                        name="repo"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        placeholder="apache/zookeeper"
+                        value={newRepo}
+                        onChange={(e) => setNewRepo(e.target.value)}
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="create-project-jira" className="text-xs font-medium text-foreground">
+                        Jira project key (optional)
+                      </label>
+                      <Input
+                        id="create-project-jira"
+                        name="jira_key"
+                        autoCorrect="off"
+                        autoCapitalize="characters"
+                        spellCheck={false}
+                        placeholder="e.g. ZOOKEEPER or ATT"
+                        value={newJiraKey}
+                        onChange={(e) => setNewJiraKey(e.target.value.toUpperCase())}
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                  {publicPresets.length > 0 && (
+                    <div className="rounded-lg border border-border/80 bg-secondary/30 p-2.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-foreground">
+                          Quick-load complex public repos (GitHub + Live Public Jira ready):
+                        </span>
+                        <span className="text-[10px] text-muted-foreground">
+                          {ghConnected ? "Using your GitHub token (deep history)" : "Public API mode (connect PAT in Settings for 5k/hr)"}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {publicPresets.map((preset) => (
+                          <button
+                            key={preset.full_name}
+                            type="button"
+                            onClick={() => {
+                              setNewName(preset.name);
+                              setNewRepo(preset.full_name);
+                              setNewJiraKey(preset.jira_project_key ?? "");
+                              setNewJiraSiteUrl(preset.jira_site_url ?? "");
+                            }}
+                            title={`${preset.stack} — ${preset.description}`}
+                            className={cn(
+                              "inline-flex items-center gap-1.5 rounded-md border bg-card px-2.5 py-1 text-[11px] font-medium text-foreground hover:border-primary/50 hover:bg-primary/5 transition-colors",
+                              newRepo === preset.full_name ? "border-primary bg-primary/5" : "border-border"
+                            )}
+                          >
+                            <Github className="h-3 w-3 text-primary" />
+                            <span>{preset.full_name}</span>
+                            {preset.jira_project_key ? (
+                              <span className="rounded bg-[#0052CC]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[#0052CC]">
+                                + Jira {preset.jira_project_key}
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-muted-foreground hidden sm:inline">
+                                · {preset.stack.split(" · ")[0]}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  <div className="flex justify-end gap-2">
+                    <Button type="button" variant="ghost" size="sm" onClick={() => setShowCreate(false)}>
+                      Cancel
+                    </Button>
+                    <Button type="submit" size="sm" loading={creating} disabled={!newName.trim()}>
+                      Create Project
+                    </Button>
+                  </div>
+                </form>
               </CardContent>
             </Card>
           </motion.div>
@@ -458,8 +663,8 @@ export default function ProjectsPage({ params }: Props) {
       </AnimatePresence>
 
       {!ghConnected && !jiraStatus.connected && !loading && (
-        <Alert variant="warning" title="No tracker connected">
-          Go to Settings → Integrations to connect GitHub or Jira before linking project data.
+        <Alert variant="warning" title="Unified GitHub + Jira Ready (No Jira Account Required)">
+          Sync any public GitHub repo (`owner/repo`), try Apache presets like `apache/zookeeper` (+ live public Apache Jira `ZOOKEEPER`), or add Jira tickets &amp; sprints directly on any project card.
         </Alert>
       )}
 
@@ -565,6 +770,7 @@ export default function ProjectsPage({ params }: Props) {
               workspaceSlug={workspace}
               ghConnected={ghConnected}
               jiraConnected={jiraStatus.connected}
+              jiraSiteUrl={jiraStatus.site_url ?? null}
               syncStatus={item.sync}
               commitCount={item.commitCount}
               prCount={item.prCount}
@@ -572,7 +778,12 @@ export default function ProjectsPage({ params }: Props) {
               graphBuilt={item.graphBuilt}
               graphNodes={item.graphNodes}
               isSynced={item.isSynced}
-              syncing={syncing === item.project.id}
+              syncing={
+                syncing === item.project.id ||
+                item.syncJob?.status === "queued" ||
+                item.syncJob?.status === "running"
+              }
+              syncJobStatus={item.syncJob ?? null}
               syncResult={syncResult?.id === item.project.id ? syncResult.msg : null}
               buildingGraph={buildingGraph === item.project.id}
               graphBuildStatus={item.buildStatus ?? null}
@@ -595,6 +806,7 @@ interface ProjectCardProps {
   workspaceSlug: string;
   ghConnected: boolean;
   jiraConnected: boolean;
+  jiraSiteUrl: string | null;
   syncStatus: SyncStatus | undefined;
   commitCount: number;
   prCount: number;
@@ -603,6 +815,7 @@ interface ProjectCardProps {
   graphNodes: number;
   isSynced: boolean;
   syncing: boolean;
+  syncJobStatus: SyncJobStatus | null;
   syncResult: string | null;
   buildingGraph: boolean;
   graphBuildStatus: GraphBuildStatus | null;
@@ -619,6 +832,7 @@ function ProjectCard({
   workspaceSlug,
   ghConnected,
   jiraConnected,
+  jiraSiteUrl,
   syncStatus,
   commitCount,
   prCount,
@@ -627,6 +841,7 @@ function ProjectCard({
   graphNodes,
   isSynced,
   syncing,
+  syncJobStatus,
   syncResult,
   buildingGraph,
   graphBuildStatus,
@@ -637,19 +852,67 @@ function ProjectCard({
   onLinkRepo,
   onDelete,
 }: ProjectCardProps) {
+  const queryClient = useQueryClient();
   const [showRepoSelect, setShowRepoSelect] = useState(false);
   const [repoSearch, setRepoSearch] = useState("");
   const [jiraKey, setJiraKey] = useState(project.jira_project_key ?? "");
   const [linkedJiraKey, setLinkedJiraKey] = useState(project.jira_project_key ?? "");
+  const [selectedJiraSite, setSelectedJiraSite] = useState(
+    jiraSiteUrl ?? PUBLIC_JIRA_SITE_OPTIONS[0].url
+  );
   const [showJiraLink, setShowJiraLink] = useState(false);
   const [jiraSyncing, setJiraSyncing] = useState(false);
   const [jiraMessage, setJiraMessage] = useState<string | null>(null);
   const [localIssueCount, setLocalIssueCount] = useState(issueCount);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [showJiraTicketsModal, setShowJiraTicketsModal] = useState(false);
+  const [ticketKey, setTicketKey] = useState("");
+  const [ticketSummary, setTicketSummary] = useState("");
+  const [ticketStatus, setTicketStatus] = useState("In Progress");
+  const [ticketSprint, setTicketSprint] = useState("Sprint 1");
+  const [ticketAssignee, setTicketAssignee] = useState("");
+  const [ticketPriority, setTicketPriority] = useState("High");
+  const [savingTicket, setSavingTicket] = useState(false);
+  const [ticketError, setTicketError] = useState<string | null>(null);
+  const jiraDialogRef = useRef<HTMLDialogElement | null>(null);
+  const pointerDownOutsideRef = useRef(false);
+
+  const { data: jiraIssues = [], refetch: refetchJiraIssues } = useQuery<JiraIssueItem[]>({
+    queryKey: ["jira-issues", workspaceSlug, project.id],
+    queryFn: () => jiraApi.listProjectIssues(workspaceSlug, project.id),
+    enabled: showJiraTicketsModal,
+  });
 
   useEffect(() => {
     setLocalIssueCount(issueCount);
   }, [issueCount]);
+
+  useEffect(() => {
+    setJiraKey(project.jira_project_key ?? "");
+    setLinkedJiraKey(project.jira_project_key ?? "");
+  }, [project.jira_project_key]);
+
+  useEffect(() => {
+    if (jiraSiteUrl) setSelectedJiraSite(jiraSiteUrl);
+  }, [jiraSiteUrl]);
+
+  useEffect(() => {
+    const dialog = jiraDialogRef.current;
+    if (!dialog) return;
+    if (showJiraTicketsModal) {
+      if (!dialog.open) dialog.showModal();
+      const prefix =
+        linkedJiraKey ||
+        project.name
+          .replace(/[^A-Za-z0-9]/g, "")
+          .toUpperCase()
+          .slice(0, 6) ||
+        "PROJ";
+      setTicketKey((prev) => prev || `${prefix}-1`);
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [showJiraTicketsModal, linkedJiraKey, project.name]);
 
   const accentColor = graphBuilt ? "#166534" : isSynced ? "#1a48ba" : "#b4690e";
   const statusLabel = graphBuilt
@@ -663,12 +926,22 @@ function ProjectCard({
   const cleanRepo = formatRepoLabel(project.github_repo_full_name);
 
   const handleLinkJira = async () => {
+    setJiraMessage(null);
+    const siteArg =
+      selectedJiraSite === "__workspace__" ? undefined : selectedJiraSite;
     try {
-      await jiraApi.linkProject(workspaceSlug, project.id, jiraKey.trim());
-      setLinkedJiraKey(jiraKey.trim().toUpperCase());
-      setJiraKey(jiraKey.trim().toUpperCase());
+      const linked = await jiraApi.linkProject(
+        workspaceSlug,
+        project.id,
+        jiraKey.trim(),
+        siteArg
+      );
+      setLinkedJiraKey(linked.jira_project_key);
+      setJiraKey(linked.jira_project_key);
       setShowJiraLink(false);
-      setJiraMessage(`Jira project ${jiraKey.trim().toUpperCase()} linked.`);
+      void queryClient.invalidateQueries({ queryKey: ["jira-status", workspaceSlug] });
+      void queryClient.invalidateQueries({ queryKey: ["projects", workspaceSlug] });
+      setJiraMessage(`Jira project ${linked.jira_project_key} linked (${linked.site_url ?? "connected"}).`);
     } catch (err: unknown) {
       const detail = (err as { response?: { data?: { detail?: string } } })
         ?.response?.data?.detail;
@@ -679,17 +952,72 @@ function ProjectCard({
   const handleJiraSync = async () => {
     setJiraSyncing(true);
     setJiraMessage(null);
+    const siteArg =
+      selectedJiraSite === "__workspace__" ? undefined : selectedJiraSite;
     try {
-      const result = await jiraApi.syncProject(workspaceSlug, project.id);
+      const result = await jiraApi.syncProject(workspaceSlug, project.id, siteArg);
       const status = await githubApi.syncStatus(workspaceSlug, project.id);
       setLocalIssueCount(status.issue_count);
-      setJiraMessage(`✓ Synced ${result.issues_ingested} Jira issues.`);
+      void queryClient.invalidateQueries({ queryKey: ["jira-status", workspaceSlug] });
+      void queryClient.invalidateQueries({ queryKey: ["jira-issues", workspaceSlug, project.id] });
+      void queryClient.invalidateQueries({ queryKey: ["overview", workspaceSlug] });
+      void queryClient.invalidateQueries({ queryKey: ["copilot-context", workspaceSlug] });
+      setJiraMessage(`✓ Synced ${result.issues_ingested} Jira issues. Rebuild graph to connect them.`);
     } catch (err: unknown) {
       const detail = (err as { response?: { data?: { detail?: string } } })
         ?.response?.data?.detail;
       setJiraMessage(typeof detail === "string" ? detail : "Jira issue sync failed.");
     } finally {
       setJiraSyncing(false);
+    }
+  };
+
+  const handleSaveManualTicket = async () => {
+    if (!ticketKey.trim() || !ticketSummary.trim()) return;
+    setSavingTicket(true);
+    setTicketError(null);
+    try {
+      const created = await jiraApi.createManualIssue(workspaceSlug, project.id, {
+        issue_key: ticketKey.trim().toUpperCase(),
+        summary: ticketSummary.trim(),
+        status: ticketStatus,
+        sprint_name: ticketSprint.trim() || undefined,
+        assignee: ticketAssignee.trim() || undefined,
+        priority: ticketPriority,
+      });
+      const prefix = created.issue_key.split("-")[0];
+      if (!linkedJiraKey && prefix) {
+        setLinkedJiraKey(prefix);
+        setJiraKey(prefix);
+      }
+      const status = await githubApi.syncStatus(workspaceSlug, project.id);
+      setLocalIssueCount(status.issue_count);
+      setTicketSummary("");
+      const num = Number(created.issue_key.split("-")[1] ?? "1");
+      setTicketKey(`${prefix}-${Number.isFinite(num) ? num + 1 : 2}`);
+      await refetchJiraIssues();
+      void queryClient.invalidateQueries({ queryKey: ["projects", workspaceSlug] });
+      void queryClient.invalidateQueries({ queryKey: ["copilot-context", workspaceSlug] });
+      setJiraMessage(`✓ Saved Jira ticket ${created.issue_key}. Updating knowledge graph...`);
+      onBuildGraph();
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })
+        ?.response?.data?.detail;
+      setTicketError(typeof detail === "string" ? detail : "Could not save Jira ticket.");
+    } finally {
+      setSavingTicket(false);
+    }
+  };
+
+  const handleDeleteManualTicket = async (issueId: string) => {
+    try {
+      await jiraApi.deleteManualIssue(workspaceSlug, project.id, issueId);
+      const status = await githubApi.syncStatus(workspaceSlug, project.id);
+      setLocalIssueCount(status.issue_count);
+      await refetchJiraIssues();
+      void queryClient.invalidateQueries({ queryKey: ["copilot-context", workspaceSlug] });
+    } catch {
+      // Keep visible in dialog if delete fails
     }
   };
 
@@ -813,18 +1141,32 @@ function ProjectCard({
           </div>
         )}
 
+        {syncJobStatus &&
+          (syncJobStatus.status === "queued" || syncJobStatus.status === "running") && (
+            <div className="space-y-1.5" role="status" aria-live="polite">
+              <div className="flex items-center justify-between text-xs">
+                <span className="truncate pr-2">{syncJobStatus.message}</span>
+                <span className="font-mono shrink-0">{syncJobStatus.progress}%</span>
+              </div>
+              <progress
+                className="h-2 w-full accent-primary"
+                max={100}
+                value={syncJobStatus.progress}
+                aria-label="Repository sync progress"
+              />
+            </div>
+          )}
+
         {syncResult && (
-          <Alert variant={syncResult.toLowerCase().includes("failed") ? "error" : "success"}>
-            {syncResult}
+          <Alert variant={isErrorMessage(syncResult) ? "error" : "success"}>
+            {formatSyncMessage(syncResult)}
           </Alert>
         )}
 
         {graphResult && (
           <Alert
             variant={
-              graphBuildStatus?.status === "failed" ||
-              graphResult.toLowerCase().includes("failed") ||
-              graphResult.toLowerCase().includes("could not")
+              graphBuildStatus?.status === "failed" || isErrorMessage(graphResult)
                 ? "error"
                 : "success"
             }
@@ -850,57 +1192,333 @@ function ProjectCard({
           )}
 
         {jiraMessage && (
-          <Alert
-            variant={
-              ["failed", "could not", "rejected", "not found", "permission"].some((word) =>
-                jiraMessage.toLowerCase().includes(word)
-              )
-                ? "error"
-                : "success"
-            }
-          >
-            {jiraMessage}
-          </Alert>
-        )}
-
-        {jiraConnected && (
-          <div>
-            {showJiraLink ? (
-              <div className="flex gap-2">
-                <Input
-                  aria-label="Jira project key"
-                  placeholder="Jira project key (e.g. PAY)"
-                  value={jiraKey}
-                  onChange={(event) => setJiraKey(event.target.value.toUpperCase())}
-                />
-                <Button size="sm" onClick={handleLinkJira} disabled={!jiraKey.trim()}>
-                  Link
-                </Button>
-                <Button size="sm" variant="ghost" onClick={() => setShowJiraLink(false)}>
-                  <X className="h-4 w-4" />
-                </Button>
-              </div>
-            ) : (
-              <div className="flex flex-wrap gap-2">
-                <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setShowJiraLink(true)}>
-                  {linkedJiraKey ? `Jira: ${linkedJiraKey}` : "Link Jira"}
-                </Button>
-                {linkedJiraKey && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-7 text-xs"
-                    onClick={handleJiraSync}
-                    disabled={jiraSyncing}
-                  >
-                    <RefreshCw className={`mr-1 h-3 w-3 ${jiraSyncing ? "animate-spin" : ""}`} />
-                    {jiraSyncing ? "Syncing..." : "Sync Jira"}
-                  </Button>
-                )}
-              </div>
-            )}
+          <div role="status" aria-live="polite">
+            <Alert variant={isErrorMessage(jiraMessage) ? "error" : "success"}>
+              {jiraMessage}
+            </Alert>
           </div>
         )}
+
+        <div>
+          {showJiraLink ? (
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleLinkJira();
+              }}
+              className="space-y-2 rounded-lg border border-border/80 bg-secondary/20 p-2.5"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="space-y-1">
+                  <label htmlFor={`jira-site-${project.id}`} className="text-[11px] font-medium text-foreground">
+                    Jira Server
+                  </label>
+                  <select
+                    id={`jira-site-${project.id}`}
+                    value={selectedJiraSite}
+                    onChange={(event) => setSelectedJiraSite(event.target.value)}
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                  >
+                    {jiraConnected && (
+                      <option value="__workspace__">
+                        Connected Workspace Jira ({jiraSiteUrl ?? "Cloud"})
+                      </option>
+                    )}
+                    {PUBLIC_JIRA_SITE_OPTIONS.map((opt) => (
+                      <option key={opt.url} value={opt.url}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor={`jira-key-${project.id}`} className="text-[11px] font-medium text-foreground">
+                    Jira Project Key
+                  </label>
+                  <Input
+                    id={`jira-key-${project.id}`}
+                    autoCorrect="off"
+                    autoCapitalize="characters"
+                    spellCheck={false}
+                    placeholder="e.g. ZOOKEEPER or HDDS"
+                    value={jiraKey}
+                    onChange={(event) => setJiraKey(event.target.value.toUpperCase())}
+                    className="h-9 font-mono text-xs"
+                  />
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-1.5">
+                <Button type="button" size="sm" variant="ghost" onClick={() => setShowJiraLink(false)}>
+                  Cancel
+                </Button>
+                <Button type="submit" size="sm" disabled={!jiraKey.trim()}>
+                  Link Jira
+                </Button>
+              </div>
+            </form>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs"
+                onClick={() => setShowJiraLink(true)}
+              >
+                {linkedJiraKey ? `Jira: ${linkedJiraKey}` : "Link Public / Cloud Jira"}
+              </Button>
+              {linkedJiraKey && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={handleJiraSync}
+                  disabled={jiraSyncing}
+                >
+                  <RefreshCw className={`mr-1 h-3 w-3 ${jiraSyncing ? "animate-spin" : ""}`} />
+                  {jiraSyncing ? "Syncing Jira..." : "Sync Jira"}
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs gap-1"
+                onClick={() => setShowJiraTicketsModal(true)}
+              >
+                <Layers className="h-3 w-3" />
+                Jira Sprints &amp; Tickets
+              </Button>
+            </div>
+          )}
+        </div>
+
+        <dialog
+          ref={jiraDialogRef}
+          aria-labelledby={`jira-dialog-title-${project.id}`}
+          onClose={() => setShowJiraTicketsModal(false)}
+          onPointerDown={(event) => {
+            const dialog = jiraDialogRef.current;
+            if (!dialog) return;
+            const r = dialog.getBoundingClientRect();
+            pointerDownOutsideRef.current =
+              event.clientX < r.left ||
+              event.clientX > r.right ||
+              event.clientY < r.top ||
+              event.clientY > r.bottom;
+          }}
+          onPointerUp={(event) => {
+            const dialog = jiraDialogRef.current;
+            if (!dialog || !pointerDownOutsideRef.current) return;
+            const r = dialog.getBoundingClientRect();
+            const isOut =
+              event.clientX < r.left ||
+              event.clientX > r.right ||
+              event.clientY < r.top ||
+              event.clientY > r.bottom;
+            pointerDownOutsideRef.current = false;
+            if (isOut) dialog.close();
+          }}
+          className="m-auto w-[min(94vw,42rem)] max-h-[85vh] overflow-y-auto overscroll-contain rounded-xl border border-border bg-card p-0 text-foreground shadow-2xl backdrop:bg-black/50 backdrop:backdrop-blur-[1px]"
+        >
+          <div className="p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h1 id={`jira-dialog-title-${project.id}`} className="text-base font-semibold">
+                  Jira Tickets &amp; Sprints — {project.name}
+                </h1>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Add Jira tickets &amp; sprint goals for your own repositories, or inspect synced Jira issues linked to GitHub commits.
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7 shrink-0"
+                aria-label="Close Jira tickets dialog"
+                onClick={() => jiraDialogRef.current?.close()}
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+
+            {ticketError && (
+              <div role="alert">
+                <Alert variant="error">{ticketError}</Alert>
+              </div>
+            )}
+
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleSaveManualTicket();
+              }}
+              className="space-y-3 rounded-lg border border-border/80 bg-secondary/20 p-3"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div className="space-y-1">
+                  <label htmlFor={`ticket-key-${project.id}`} className="text-xs font-medium">
+                    Issue Key <span aria-hidden="true">*</span>
+                  </label>
+                  <Input
+                    id={`ticket-key-${project.id}`}
+                    required
+                    autoFocus
+                    autoCorrect="off"
+                    autoCapitalize="characters"
+                    spellCheck={false}
+                    placeholder="e.g. ATT-1"
+                    value={ticketKey}
+                    onChange={(e) => setTicketKey(e.target.value.toUpperCase())}
+                    className="font-mono text-xs"
+                  />
+                </div>
+                <div className="space-y-1 sm:col-span-2">
+                  <label htmlFor={`ticket-summary-${project.id}`} className="text-xs font-medium">
+                    Summary <span aria-hidden="true">*</span>
+                  </label>
+                  <Input
+                    id={`ticket-summary-${project.id}`}
+                    required
+                    placeholder="e.g. Add face verification confidence check in attendance flow"
+                    value={ticketSummary}
+                    onChange={(e) => setTicketSummary(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div className="space-y-1">
+                  <label htmlFor={`ticket-status-${project.id}`} className="text-xs font-medium">
+                    Status
+                  </label>
+                  <select
+                    id={`ticket-status-${project.id}`}
+                    value={ticketStatus}
+                    onChange={(e) => setTicketStatus(e.target.value)}
+                    className="h-9 w-full rounded-md border border-input bg-background px-2 text-xs"
+                  >
+                    <option value="To Do">To Do</option>
+                    <option value="In Progress">In Progress</option>
+                    <option value="In Review">In Review</option>
+                    <option value="Done">Done</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor={`ticket-priority-${project.id}`} className="text-xs font-medium">
+                    Priority
+                  </label>
+                  <select
+                    id={`ticket-priority-${project.id}`}
+                    value={ticketPriority}
+                    onChange={(e) => setTicketPriority(e.target.value)}
+                    className="h-9 w-full rounded-md border border-input bg-background px-2 text-xs"
+                  >
+                    <option value="Highest">Highest</option>
+                    <option value="High">High</option>
+                    <option value="Medium">Medium</option>
+                    <option value="Low">Low</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor={`ticket-sprint-${project.id}`} className="text-xs font-medium">
+                    Sprint / Release
+                  </label>
+                  <Input
+                    id={`ticket-sprint-${project.id}`}
+                    placeholder="Sprint 1"
+                    value={ticketSprint}
+                    onChange={(e) => setTicketSprint(e.target.value)}
+                    className="text-xs"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor={`ticket-assignee-${project.id}`} className="text-xs font-medium">
+                    Assignee
+                  </label>
+                  <Input
+                    id={`ticket-assignee-${project.id}`}
+                    placeholder="Developer name"
+                    value={ticketAssignee}
+                    onChange={(e) => setTicketAssignee(e.target.value)}
+                    className="text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span className="text-[11px] text-muted-foreground">
+                  Tip: Reference {ticketKey || "PROJ-1"} in commits or PRs to trace code ↔ Jira automatically.
+                </span>
+                <Button
+                  type="submit"
+                  size="sm"
+                  loading={savingTicket}
+                  disabled={!ticketKey.trim() || !ticketSummary.trim()}
+                >
+                  Save Ticket &amp; Update Graph
+                </Button>
+              </div>
+            </form>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs font-semibold text-muted-foreground">
+                <span>Jira Tickets in Graph ({jiraIssues.length})</span>
+                {linkedJiraKey && <span className="font-mono">{linkedJiraKey}</span>}
+              </div>
+              {jiraIssues.length === 0 ? (
+                <p className="text-xs text-muted-foreground py-4 text-center border border-dashed rounded-lg">
+                  No Jira tickets added yet. Add a ticket above or link a public Jira key (like ZOOKEEPER).
+                </p>
+              ) : (
+                <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                  {jiraIssues.map((ticket) => (
+                    <div
+                      key={ticket.id}
+                      className="flex items-start justify-between gap-2 rounded-lg border border-border/70 bg-background px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono font-semibold text-[#0052CC]">
+                            {ticket.issue_key}
+                          </span>
+                          <Badge variant={ticket.is_closed ? "success" : "warning"} className="text-[10px]">
+                            {ticket.status}
+                          </Badge>
+                          {ticket.sprint_name && (
+                            <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] text-foreground">
+                              {ticket.sprint_name}
+                            </span>
+                          )}
+                          {ticket.assignee && (
+                            <span className="text-[10px] text-muted-foreground">
+                              · {ticket.assignee}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-foreground/90 truncate">{ticket.summary}</p>
+                      </div>
+                      {!ticket.url && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-6 w-6 shrink-0 text-muted-foreground hover:text-destructive"
+                          aria-label={`Delete ${ticket.issue_key}`}
+                          onClick={() => void handleDeleteManualTicket(ticket.id)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </dialog>
 
         <AnimatePresence>
           {showRepoSelect && !project.github_repo_full_name && (
@@ -934,7 +1552,7 @@ function ProjectCard({
         </AnimatePresence>
 
         <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-border/60">
-          {!project.github_repo_full_name && ghConnected && (
+          {!project.github_repo_full_name && (
             <Button
               variant="outline"
               size="sm"
@@ -954,7 +1572,11 @@ function ProjectCard({
               disabled={syncing}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
-              {syncing ? "Syncing..." : isSynced ? "Re-sync" : "Sync Now"}
+              {syncing
+                ? `Syncing ${syncJobStatus?.progress ?? 0}%`
+                : isSynced
+                ? "Re-sync & Rebuild"
+                : "Sync & Build"}
             </Button>
           )}
 

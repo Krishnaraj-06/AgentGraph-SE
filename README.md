@@ -6,7 +6,7 @@
 
 ## 1. Project Overview
 
-AgentGraph-SE is a full-stack Software Engineering Intelligence platform built with FastAPI, PostgreSQL, Neo4j, Qdrant, and Next.js. It ingests repository metadata (commits, pull requests, files, contributors) from GitHub into structured relational storage and constructs a Neo4j Engineering Knowledge Graph for workspace-scoped exploration and downstream AI analysis.
+AgentGraph-SE is a full-stack Software Engineering Intelligence platform built with FastAPI, PostgreSQL, Neo4j, Qdrant, and Next.js. It ingests repository metadata (commits, pull requests, files, contributors) from GitHub into structured relational storage and constructs a Neo4j Engineering Knowledge Graph for workspace-scoped exploration and downstream AI analysiss.
 
 ---
 
